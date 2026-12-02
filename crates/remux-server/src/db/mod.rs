@@ -36,6 +36,9 @@ pub use webhook::*;
 pub async fn connect(url: &str, slow_query_threshold_ms: u64) -> Result<SqlitePool> {
     let opts = SqliteConnectOptions::from_str(url)?
         .journal_mode(SqliteJournalMode::Wal)
+        // Once a checkpoint resets the WAL, truncate the file back to 64 MiB
+        // instead of keeping a write burst's high-water mark on disk forever.
+        .pragma("journal_size_limit", "67108864")
         .synchronous(SqliteSynchronous::Normal)
         .pragma("wal_autocheckpoint", "1000")
         .pragma("cache_size", "-65536")
@@ -552,6 +555,29 @@ impl<'q> QueryBuilderExt<'q> for sqlx::QueryBuilder<'q, sqlx::Sqlite> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn pool_connections_limit_the_wal_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path()
+                .join("db.sqlite")
+                .display()
+        );
+        let db = super::connect(&url, 10_000)
+            .await
+            .unwrap();
+        let mut conn = db
+            .acquire()
+            .await
+            .unwrap();
+        let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(limit, 64 << 20);
+    }
+
     /// X shares an imdb id with Y, and Y a tmdb id with Z, so the dedupe maps
     /// X -> Y -> Z. X's season must end up under Z, not under Y (itself a
     /// loser, whose delete would cascade the season away).
