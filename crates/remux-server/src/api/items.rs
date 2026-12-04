@@ -1535,10 +1535,43 @@ pub async fn library_refresh(
 
 #[get("/items/{id}/localtrailers")]
 pub async fn items_local_trailers(
-    _state: State<AppState>,
-    _session: auth::AuthSession,
-    _path: Path<Uuid>,
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+    session: auth::AuthSession,
+    Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
+    // Infuse permanently caches Movie metadata in its on-device SQLite DB and
+    // skips `GET /items/{id}` when opening an already-cached Movie's detail
+    // page — calling only `/localtrailers` + `/specialfeatures`. Trigger
+    // foreground pre-warming strictly for `Movie` items here (TV episodes and
+    // seasons already pre-warm via `/shows/*`, and tvOS Background App Refresh
+    // polls `/localtrailers` for Top Shelf episodes).
+    let allow_ram_prewarm = crate::fast_start::allow_ram_prewarm_for_headers(&headers);
+    let ctx = state.ctx.clone();
+    let user_id = session.user.id;
+    tokio::spawn(async move {
+        let Ok(Some(media)) = db::Media::get_by_id(&ctx.db, &id).await else {
+            return;
+        };
+        if media.kind != db::MediaKind::Movie {
+            return;
+        }
+        if media.is_unreleased(&ctx.db).await {
+            return;
+        }
+        warm_providers_cache(&ctx, &media);
+        crate::services::stream_service::spawn_preemptive_probe_with_opts(
+            &ctx,
+            media.id,
+            Some(user_id),
+            crate::services::stream_service::PreemptiveProbeOpts {
+                foreground: true,
+                allow_ram_prewarm,
+                ..Default::default()
+            },
+        );
+    });
+
     Ok(Json(Vec::<api::BaseItemDto>::new()))
 }
 
@@ -8810,5 +8843,127 @@ mod tests {
         })
         .await;
         assert_visible([true, false, true]).await;
+    }
+
+    #[tokio::test]
+    async fn local_trailers_prewarms_movies_and_respects_remote_headers_but_skips_episodes() {
+        use crate::integration_test::{
+            auth_header_with_token, authenticated_server, insert_test_source,
+        };
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+        let user_id: Uuid = get_user_id(&server, &auth)
+            .await
+            .parse()
+            .unwrap();
+        let now = Utc::now().naive_utc();
+
+        let movie =
+            insert_media(&ctx.db, "Cached Infuse Movie", db::MediaKind::Movie, "tt9000091")
+                .await;
+        sqlx::query("UPDATE media SET streams_refreshed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(movie.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+        let movie_stream = insert_test_source(ctx).await;
+        sqlx::query("UPDATE media SET parent_id = ? WHERE id = ?")
+            .bind(movie.id)
+            .bind(movie_stream.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+
+        let series =
+            insert_media(&ctx.db, "Top Shelf Series", db::MediaKind::Series, "tt9000092")
+                .await;
+        let mut episode = db::Media {
+            id: Uuid::new_v4(),
+            title: "Top Shelf Episode".to_string(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(1),
+            parent_idx: Some(1),
+            created_at: now,
+            updated_at: now,
+            streams_refreshed_at: Some(now),
+            ..Default::default()
+        };
+        episode.save(&ctx.db).await.unwrap();
+        let ep_stream = insert_test_source(ctx).await;
+        sqlx::query("UPDATE media SET parent_id = ? WHERE id = ?")
+            .bind(episode.id)
+            .bind(ep_stream.id)
+            .execute(&ctx.db)
+            .await
+            .unwrap();
+
+        // Remote movie open via /localtrailers -> pre-warms liveness with ram_warmed=false.
+        server
+            .get(&format!("/items/{}/localtrailers", movie.id))
+            .add_header(http::header::AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .add_header("cf-connecting-ip", HeaderValue::from_static("203.0.113.42"))
+            .await
+            .assert_status_ok();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let entry = loop {
+            if let Some(e) = crate::services::stream_service::recent_preemptive_probe_entry(
+                movie.id,
+                Some(user_id),
+            ) {
+                break e;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for movie /localtrailers pre-warm"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(!entry.1, "remote /localtrailers must skip RAM pre-warm");
+
+        // LAN movie open upgrades recent remote-only probe to ram_warmed=true.
+        server
+            .get(&format!("/items/{}/localtrailers", movie.id))
+            .add_header(http::header::AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .await
+            .assert_status_ok();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if crate::services::stream_service::recent_preemptive_probe_entry(
+                movie.id,
+                Some(user_id),
+            )
+            .is_some_and(|(_, ram_warmed)| ram_warmed)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for LAN /localtrailers RAM upgrade"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Episode /localtrailers must NOT trigger movie detail pre-warm.
+        server
+            .get(&format!("/items/{}/localtrailers", episode.id))
+            .add_header(http::header::AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .await
+            .assert_status_ok();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            crate::services::stream_service::recent_preemptive_probe_entry(
+                episode.id,
+                Some(user_id),
+            )
+            .is_none(),
+            "episode /localtrailers must not trigger movie pre-warm"
+        );
     }
 }

@@ -2032,6 +2032,16 @@ pub fn clear_recent_preemptive_probe(item_id: Uuid) {
     RECENT_PREEMPTIVE_PROBES.retain(|(id, _), _| *id != item_id);
 }
 
+#[cfg(test)]
+pub(crate) fn recent_preemptive_probe_entry(
+    item_id: Uuid,
+    user_id: Option<Uuid>,
+) -> Option<(std::time::Instant, bool)> {
+    RECENT_PREEMPTIVE_PROBES
+        .get(&(item_id, user_id))
+        .map(|e| *e)
+}
+
 /// If a preemptive probe is actively executing (holding a worker permit) for `item_id`,
 /// await its completion up to 3 seconds so foreground PlaybackInfo coalesces with it.
 /// If the probe is merely waiting in the queue (or not scheduled), returns immediately (0ms).
