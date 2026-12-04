@@ -5279,12 +5279,34 @@ impl Media {
                                     .any(|k| matches!(k, MediaKind::Episode))
                         })
                         .unwrap_or(true);
-                    push_release_date_filter(
-                        qb,
-                        "media",
-                        threshold,
-                        needs_parent_fallback,
-                    );
+                    let may_hold_seasons = filter
+                        .kind
+                        .as_ref()
+                        .map(|k| {
+                            k.is_empty()
+                                || k.iter()
+                                    .any(|k| matches!(k, MediaKind::Season))
+                        })
+                        .unwrap_or(true);
+                    if may_hold_seasons {
+                        qb.push(" AND ((1=1");
+                        push_release_date_filter(
+                            qb,
+                            "media",
+                            threshold,
+                            needs_parent_fallback,
+                        );
+                        qb.push(") OR ");
+                        push_undated_season_release_filter(qb, "media", threshold);
+                        qb.push(")");
+                    } else {
+                        push_release_date_filter(
+                            qb,
+                            "media",
+                            threshold,
+                            needs_parent_fallback,
+                        );
+                    }
                 }
             }
 
@@ -9007,6 +9029,28 @@ pub fn push_release_date_filter(
     }
 }
 
+/// A season without a date of its own (TMDB's season list often has none,
+/// e.g. most of One Piece's) is shown once one of its episodes is released, as
+/// Jellyfin shows every season that isn't missing. Pushed as an alternative to
+/// [`push_release_date_filter`], and only when the query can return seasons:
+/// the episode lookup reads the row's `id`, which keeps a library count from
+/// being answered by `idx_media_kind_title_avail` alone.
+pub fn push_undated_season_release_filter(
+    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    alias: &str,
+    threshold: NaiveDateTime,
+) {
+    let a = format!("{alias}.");
+    qb.push(format!(
+        "({a}kind = 'season' AND +{a}digital_released_at IS NULL \
+          AND +{a}released_at IS NULL \
+          AND EXISTS (SELECT 1 FROM media e WHERE e.parent_id = {a}id \
+            AND e.kind = 'episode' \
+            AND COALESCE(e.digital_released_at, e.released_at) <= "
+    ))
+    .push_bind(threshold)
+    .push("))");
+}
 /// The policy part of a filter for `user`: rating, tag and filter-rule limits,
 /// plus the user id the rules are evaluated for. `None` when the policy doesn't
 /// restrict content (no policy, or one that only hides collections).
