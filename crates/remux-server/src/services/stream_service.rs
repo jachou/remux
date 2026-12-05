@@ -1837,7 +1837,17 @@ impl StreamService {
                                 let item_id = self.item_id;
                                 let user_id = self.user_id;
                                 let db_pool = self.ctx.db.clone();
-                                let is_4k = cached.media_streams.iter().any(|s| s.width.unwrap_or(0) >= 2160 || s.height.unwrap_or(0) >= 2160);
+                                let has_probed_dims = cached
+                                    .media_streams
+                                    .iter()
+                                    .any(|s| s.width.unwrap_or(0) > 0 || s.height.unwrap_or(0) > 0);
+                                let is_4k = if has_probed_dims {
+                                    Some(cached.media_streams.iter().any(|s| {
+                                        s.width.unwrap_or(0) >= 2160 || s.height.unwrap_or(0) >= 2160
+                                    }))
+                                } else {
+                                    crate::fast_start::stream_info_is_4k_hint(si)
+                                };
                                 let stream_size = si.size.map(|s| s as u64);
                                 let prewarm_notify_guard =
                                     crate::fast_start::register_active_prewarm_notify(url);
@@ -1848,13 +1858,13 @@ impl StreamService {
                                         crate::fast_start::calculate_fast_start_resume_head_size(
                                             &url_clone,
                                             stream_size,
-                                            Some(is_4k),
+                                            is_4k,
                                         )
                                     } else {
                                         crate::fast_start::calculate_fast_start_head_size(
                                             &url_clone,
                                             stream_size,
-                                            Some(is_4k),
+                                            is_4k,
                                         )
                                     };
                                     crate::fast_start::prewarm_fast_start(
@@ -1926,7 +1936,7 @@ impl StreamService {
                         let head_size = crate::fast_start::calculate_fast_start_head_size(
                             url,
                             si.size.map(|s| s as u64),
-                            None,
+                            crate::fast_start::stream_info_is_4k_hint(si),
                         );
                         tokio::spawn(async move {
                             let resume_pos = crate::fast_start::lookup_resume_position(&db_pool, user_id, Some(item_id)).await;
@@ -1974,7 +1984,7 @@ impl StreamService {
                     let head_size = crate::fast_start::calculate_fast_start_head_size(
                         &url,
                         si.size.map(|s| s as u64),
-                        None,
+                        crate::fast_start::stream_info_is_4k_hint(si),
                     );
                     tokio::spawn(async move {
                         let resume_pos = crate::fast_start::lookup_resume_position(&db_pool, user_id, Some(item_id)).await;
@@ -2285,7 +2295,17 @@ pub fn spawn_preemptive_probe_with_opts(
                                     let headers_clone = request_headers.clone();
                                     let db_pool = ctx.db.clone();
                                     let size_opt = si.size.map(|s| s as u64);
-                                    let is_4k = cached.media_streams.iter().any(|s| s.width.unwrap_or(0) >= 2160 || s.height.unwrap_or(0) >= 2160);
+                                    let has_probed_dims = cached
+                                        .media_streams
+                                        .iter()
+                                        .any(|s| s.width.unwrap_or(0) > 0 || s.height.unwrap_or(0) > 0);
+                                    let is_4k = if has_probed_dims {
+                                        Some(cached.media_streams.iter().any(|s| {
+                                            s.width.unwrap_or(0) >= 2160 || s.height.unwrap_or(0) >= 2160
+                                        }))
+                                    } else {
+                                        crate::fast_start::stream_info_is_4k_hint(si)
+                                    };
                                     let prewarm_priority = if opts.foreground {
                                         crate::fast_start::PrewarmPriority::High
                                     } else {
@@ -2298,13 +2318,13 @@ pub fn spawn_preemptive_probe_with_opts(
                                             crate::fast_start::calculate_fast_start_resume_head_size(
                                                 &url_clone,
                                                 size_opt,
-                                                Some(is_4k),
+                                                is_4k,
                                             )
                                         } else {
                                             crate::fast_start::calculate_fast_start_head_size(
                                                 &url_clone,
                                                 size_opt,
-                                                Some(is_4k),
+                                                is_4k,
                                             )
                                         };
                                         crate::fast_start::prewarm_fast_start(

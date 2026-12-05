@@ -1218,9 +1218,14 @@ impl UserMediaState {
                 .unwrap_or(90);
 
             let played = runtime > 0 && position_seconds >= runtime * max_pct / 100;
+            // Cap the minimum resume threshold at 2 minutes so stopping a long movie
+            // (e.g. 3 hours, where 5% would be 9 minutes) after a few minutes still
+            // preserves Continue Watching progress.
+            const MAX_MIN_RESUME_SECONDS: i64 = 120;
+            let min_resume_seconds = (runtime * min_pct / 100).min(MAX_MIN_RESUME_SECONDS);
             let no_resume = runtime > 0
                 && (runtime < min_duration
-                    || position_seconds < runtime * min_pct / 100);
+                    || position_seconds < min_resume_seconds);
 
             if played {
                 ms.playback_position = 0;
@@ -2613,5 +2618,63 @@ mod identity_reattach_tests {
             "the orphaned legacy row should have been found via the backfilled identity"
         );
         assert_eq!(reattached.play_count, 9);
+    }
+
+    #[tokio::test]
+    async fn long_movie_resume_threshold_capped_at_two_minutes() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut movie = db::Media {
+            id: Uuid::new_v4(),
+            title: "Three Hour Epic".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt9990123".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie.save(&ctx.db).await.unwrap();
+
+        let runtime_3h = 3 * 3600; // 10,800s (5% would be 540s = 9 min)
+
+        // Stopping at 90s (< 120s cap) should clear resume position.
+        UserMediaState::update_playback(&ctx.db, &user, &movie, 90 * 10_000_000, None, None, Some(runtime_3h))
+            .await
+            .unwrap();
+        let state_short = UserMediaState::get_or_new(&ctx.db, &user, &movie).await.unwrap();
+        assert_eq!(state_short.playback_position, 0);
+
+        // Stopping at 150s (2:30, >= 120s cap, even though < 5% = 9 min) must preserve resume position.
+        UserMediaState::update_playback(&ctx.db, &user, &movie, 150 * 10_000_000, None, None, Some(runtime_3h))
+            .await
+            .unwrap();
+        let state_saved = UserMediaState::get_or_new(&ctx.db, &user, &movie).await.unwrap();
+        assert_eq!(state_saved.playback_position, 150);
+
+        // Short 20-minute episode (1200s): 5% = 60s (< 120s cap), so 70s still saves resume.
+        let mut ep = db::Media {
+            id: Uuid::new_v4(),
+            title: "Sitcom Ep".into(),
+            kind: db::MediaKind::Movie,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt9990124".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        ep.save(&ctx.db).await.unwrap();
+        UserMediaState::update_playback(&ctx.db, &user, &ep, 70 * 10_000_000, None, None, Some(1200))
+            .await
+            .unwrap();
+        let ep_state = UserMediaState::get_or_new(&ctx.db, &user, &ep).await.unwrap();
+        assert_eq!(ep_state.playback_position, 70);
     }
 }

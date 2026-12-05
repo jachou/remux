@@ -85,6 +85,31 @@ pub fn set_force_direct_307(val: bool) {
     FORCE_DIRECT_307.store(val, Ordering::Relaxed);
 }
 
+fn has_4k_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("2160p")
+        || lower.contains("4k")
+        || lower.contains("uhd")
+        || lower.contains("remux")
+}
+
+/// Infer whether a `StreamInfo` represents a 4K / UHD / Remux stream from its
+/// addon metadata (`filename`, `name`, `description`, `binge_group`) so opaque
+/// debrid/proxy URLs without resolution tokens still receive the 64 MB head buffer.
+pub fn stream_info_is_4k_hint(si: &crate::stream::StreamInfo) -> Option<bool> {
+    let fields = [
+        si.filename.as_deref(),
+        si.name.as_deref(),
+        si.description.as_deref(),
+        si.binge_group.as_deref(),
+    ];
+    if fields.into_iter().flatten().any(has_4k_keyword) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Helper to determine if a stream is 4K / UHD based on URL clues, file size, or 4K flags.
 pub fn is_4k_stream(
     url: &str,
@@ -99,11 +124,7 @@ pub fn is_4k_stream(
             return true;
         }
     }
-    let lower = url.to_ascii_lowercase();
-    lower.contains("2160p")
-        || lower.contains("4k")
-        || lower.contains("uhd")
-        || lower.contains("remux")
+    has_4k_keyword(url)
 }
 
 /// Determines the ideal Fast-Start head buffer size based on URL clues, file size, or 4K flags.
@@ -2806,6 +2827,39 @@ mod tests {
         assert_eq!(
             calculate_fast_start_head_size(url_4k, None, None),
             64 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn opaque_url_4k_metadata_gets_64mb_head_buffer() {
+        let opaque_url = "https://meteor.example.com/eyJ0b2tlbiI6InRlc3QifQ/play/32c21557/-1/s2e6";
+        let episode_size_6gb = Some(6 * 1024 * 1024 * 1024u64);
+
+        // Without metadata hint, an opaque <8 GiB URL falls back to 32 MB.
+        assert_eq!(
+            calculate_fast_start_head_size(opaque_url, episode_size_6gb, None),
+            32 * 1024 * 1024
+        );
+
+        // With 2160p in filename, name, description, or binge_group, it gets 64 MB.
+        let mut si = crate::stream::StreamInfo::default();
+        si.filename = Some("Show.S02E06.2160p.ATV.WEB-DL.DV.mkv".to_string());
+        assert_eq!(stream_info_is_4k_hint(&si), Some(true));
+        assert_eq!(
+            calculate_fast_start_head_size(opaque_url, episode_size_6gb, stream_info_is_4k_hint(&si)),
+            64 * 1024 * 1024
+        );
+
+        let mut si_name = crate::stream::StreamInfo::default();
+        si_name.name = Some("TorBox 4K DV".to_string());
+        assert_eq!(stream_info_is_4k_hint(&si_name), Some(true));
+
+        let mut si_1080p = crate::stream::StreamInfo::default();
+        si_1080p.filename = Some("Show.S02E06.1080p.WEB-DL.mkv".to_string());
+        assert_eq!(stream_info_is_4k_hint(&si_1080p), None);
+        assert_eq!(
+            calculate_fast_start_head_size(opaque_url, episode_size_6gb, stream_info_is_4k_hint(&si_1080p)),
+            32 * 1024 * 1024
         );
     }
 

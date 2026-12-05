@@ -1502,7 +1502,11 @@ async fn check_liveness_with_fallback(
                     let hdrs_c = request_headers.clone();
                     let item_id = stream.parent_id.unwrap_or(stream.id);
                     let head_sz = stream.stream_info.as_ref().map(|si| {
-                        crate::fast_start::calculate_fast_start_head_size(&url_c, si.size.map(|s| s as u64), None)
+                        crate::fast_start::calculate_fast_start_head_size(
+                            &url_c,
+                            si.size.map(|s| s as u64),
+                            crate::fast_start::stream_info_is_4k_hint(si),
+                        )
                     });
                     let prewarm_notify_guard =
                         crate::fast_start::register_active_prewarm_notify(url);
