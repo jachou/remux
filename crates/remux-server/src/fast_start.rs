@@ -2404,6 +2404,13 @@ fn parse_range_bounds(range_str: &str, total_size: u64) -> Option<(u64, u64)> {
 }
 
 /// Determines whether a Range header starts inside the cached head buffer.
+/// Minimum remaining bytes required to serve an open-ended (or past-buffer) Range
+/// request from RAM. Players like mpv/FFmpeg reconnect at chunk boundaries with a
+/// 4,096-byte overlap (`prev_end + 1 - 4096`); if we served that tiny tail sliver
+/// from RAM, the player would hit EOF at the same byte, back up 4,096 bytes again,
+/// and loop forever instead of handing off to the CDN via 307.
+const FAST_START_MIN_BOUNDARY_REMAINING: u64 = 64 * 1024;
+
 fn is_head_range(range_str: &str, head_len: usize, total_size: u64) -> bool {
     if head_len == 0 {
         return false;
@@ -2411,7 +2418,14 @@ fn is_head_range(range_str: &str, head_len: usize, total_size: u64) -> bool {
     let Some((start, end)) = parse_range_bounds(range_str, total_size) else {
         return false;
     };
-    start < (head_len as u64) && end >= start
+    let head_end = head_len as u64;
+    if !(start < head_end && end >= start) {
+        return false;
+    }
+    if end >= head_end && head_end < total_size && (head_end - start) <= FAST_START_MIN_BOUNDARY_REMAINING {
+        return false;
+    }
+    true
 }
 
 /// Determines whether a Range header is requesting the tail (MKV Cues / seekhead) region.
@@ -2428,11 +2442,17 @@ fn is_resume_range(range_str: &str, resume_buf: Option<&(u64, Bytes)>, total_siz
     let Some((resume_start, resume_bytes)) = resume_buf else {
         return false;
     };
-    let Some((start, _)) = parse_range_bounds(range_str, total_size) else {
+    let Some((start, end)) = parse_range_bounds(range_str, total_size) else {
         return false;
     };
     let resume_end = resume_start + (resume_bytes.len() as u64);
-    start >= *resume_start && start < resume_end
+    if !(start >= *resume_start && start < resume_end && end >= start) {
+        return false;
+    }
+    if end >= resume_end && resume_end < total_size && (resume_end - start) <= FAST_START_MIN_BOUNDARY_REMAINING {
+        return false;
+    }
+    true
 }
 
 fn read_ebml_id(slice: &[u8]) -> Option<(u32, usize)> {
@@ -3993,5 +4013,31 @@ mod tests {
             resp_err.headers().get("X-Remux-FastStart").and_then(|v| v.to_str().ok()),
             Some("remote-direct-resolver-uncached")
         );
+    }
+
+    #[test]
+    fn boundary_overlap_sliver_redirects_instead_of_looping() {
+        let total_size: u64 = 5_000_000_000;
+        let head_len: usize = 32 * 1024 * 1024;
+        let resume_start: u64 = 3_700_000_000;
+        let resume_bytes = Bytes::from(vec![0u8; 56 * 1024 * 1024]);
+        let resume_end = resume_start + resume_bytes.len() as u64;
+        let resume_buf = Some((resume_start, resume_bytes));
+
+        // Open-ended mpv/FFmpeg 4096-byte overlap at the end of head buffer must NOT hit RAM.
+        let head_overlap = format!("bytes={}-", (head_len as u64) - 4096);
+        assert!(!is_head_range(&head_overlap, head_len, total_size));
+
+        // Explicit bounded sub-range inside head buffer still hits RAM.
+        let head_bounded = format!("bytes={}-{}", (head_len as u64) - 4096, (head_len as u64) - 1);
+        assert!(is_head_range(&head_bounded, head_len, total_size));
+
+        // Open-ended mpv/FFmpeg 4096-byte overlap at the end of resume buffer must NOT hit RAM.
+        let resume_overlap = format!("bytes={}-", resume_end - 4096);
+        assert!(!is_resume_range(&resume_overlap, resume_buf.as_ref(), total_size));
+
+        // Normal mid-resume open-ended request (> 64 KB remaining) still hits RAM.
+        let resume_mid = format!("bytes={}-", resume_start + 1024 * 1024);
+        assert!(is_resume_range(&resume_mid, resume_buf.as_ref(), total_size));
     }
 }

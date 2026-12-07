@@ -1,16 +1,32 @@
+use std::{convert::Infallible, sync::LazyLock, time::Duration};
+
 use axum::{
     Json,
     extract::{Path, State},
-    response::IntoResponse,
+    response::{
+        IntoResponse,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
 use axum_anyhow::ApiResult as Result;
 use http::StatusCode;
 use remux_macros::{delete, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::broadcast;
+use tokio_stream::{StreamExt, wrappers::BroadcastStream};
 use uuid::Uuid;
 
 use crate::{AppState, db::auth};
+
+static SETTINGS_EVENTS: LazyLock<broadcast::Sender<Uuid>> = LazyLock::new(|| {
+    let (tx, _) = broadcast::channel(64);
+    tx
+});
+
+fn notify_settings_updated(user_id: Uuid) {
+    let _ = SETTINGS_EVENTS.send(user_id);
+}
 
 const MOONFIN_SETTINGS_CLIENT: &str = "moonfin";
 const MOONFIN_SETTINGS_ID: &str = "settings";
@@ -204,6 +220,26 @@ pub async fn moonfin_defaults(_session: auth::AuthSession) -> Result<impl IntoRe
     Ok(Json(json!({})))
 }
 
+/// Real-time Server-Sent Events stream notifying connected Moonfin clients
+/// whenever the authenticated user's settings change.
+#[get("/moonfin/settings/stream")]
+pub async fn moonfin_settings_stream(
+    session: auth::AuthSession,
+) -> Result<Sse<impl tokio_stream::Stream<Item = std::result::Result<Event, Infallible>>>> {
+    let user_id = session.user.id;
+    let rx = SETTINGS_EVENTS.subscribe();
+    let initial = tokio_stream::once(Ok(Event::default().comment("connected")));
+    let updates = BroadcastStream::new(rx).filter_map(move |msg| match msg {
+        Ok(uid) if uid == user_id => Some(Ok(Event::default().data(r#"{"type":"settings_updated"}"#))),
+        _ => None,
+    });
+    Ok(Sse::new(initial.chain(updates)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(30))
+            .text("keepalive"),
+    ))
+}
+
 #[get("/moonfin/settings")]
 pub async fn get_moonfin_settings(
     State(state): State<AppState>,
@@ -283,6 +319,7 @@ pub async fn save_moonfin_settings(
         &next,
     )
     .await?;
+    notify_settings_updated(session.user.id);
 
     Ok((
         StatusCode::OK,
@@ -307,6 +344,7 @@ pub async fn delete_moonfin_settings(
         MOONFIN_SETTINGS_ID,
     )
     .await?;
+    notify_settings_updated(session.user.id);
 
     Ok(Json(json!({
         "success": true,
@@ -419,6 +457,7 @@ pub async fn save_moonfin_profile(
         &envelope,
     )
     .await?;
+    notify_settings_updated(session.user.id);
 
     Ok((
         StatusCode::OK,
