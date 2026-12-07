@@ -124,8 +124,8 @@ impl SyncPlayGroup {
 
     fn play_queue_update_data(&self, reason: &str, now: DateTime<Utc>) -> Value {
         json!({
-            "PlayingQueue": self.queue,
-            "PlayingItemPosition": self.playing_item_position,
+            "Playlist": self.queue,
+            "PlayingItemIndex": self.playing_item_position,
             "StartPositionTicks": self.current_position_ticks(now),
             "IsPlaying": self.state == GroupStateType::Playing,
             "RepeatMode": self.repeat_mode,
@@ -1276,7 +1276,7 @@ pub async fn syncplay_set_repeat_mode(
         (
             group_id,
             group.participant_device_ids(),
-            group.play_queue_update_data("SetRepeatMode", now),
+            group.play_queue_update_data("RepeatMode", now),
         )
     };
     send_group_update(&state, &update.1, update.0, "PlayQueue", update.2);
@@ -1304,7 +1304,7 @@ pub async fn syncplay_set_shuffle_mode(
         (
             group_id,
             group.participant_device_ids(),
-            group.play_queue_update_data("SetShuffleMode", now),
+            group.play_queue_update_data("ShuffleMode", now),
         )
     };
     send_group_update(&state, &update.1, update.0, "PlayQueue", update.2);
