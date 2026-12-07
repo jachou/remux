@@ -38,6 +38,7 @@ pub mod syncplay;
 pub mod system;
 pub mod tasks;
 pub mod users;
+pub mod watchparty;
 pub mod webhooks;
 
 use axum::{Json, extract::State, response::IntoResponse};
