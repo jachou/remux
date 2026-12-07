@@ -825,10 +825,27 @@ pub async fn prewarm_fast_start(
         "[FAST-START] Starting pre-warm download"
     );
 
-    // Step 1: Request the first N MB (32 MB for standard / 4K)
+    // Step 1: Request the first N MB (32 MB for standard / 64 MB for 4K).
+    // Reuse a fresh resolved CDN direct_url from STREAM_LIVENESS_CACHE when available
+    // to skip redundant StremThru/Meteor redirect hops (~350-620ms) and halve upstream calls.
+    const LIVENESS_DIRECT_URL_MAX_AGE: Duration = Duration::from_secs(15 * 60);
+    let cached_direct_url = crate::stream::STREAM_LIVENESS_CACHE
+        .get(original_url)
+        .filter(|e| e.alive && e.verified_at.elapsed() < LIVENESS_DIRECT_URL_MAX_AGE)
+        .and_then(|e| e.direct_url)
+        .filter(|u| !u.is_empty() && u != original_url && !crate::stream::is_error_video_url(u));
+    let initial_dial_url = cached_direct_url.as_deref().unwrap_or(original_url);
+    if cached_direct_url.is_some() {
+        info!(
+            %original_url,
+            dial_url = %initial_dial_url,
+            "[FAST-START] Reusing cached CDN direct_url from liveness check"
+        );
+    }
+
     let head_range = format!("bytes=0-{}", target_head_size - 1);
-    let build_head_req = || {
-        let mut req = PREWARM_CLIENT.get(original_url);
+    let build_head_req = |target_url: &str| {
+        let mut req = PREWARM_CLIENT.get(target_url);
         for (k, v) in request_headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -839,30 +856,94 @@ pub async fn prewarm_fast_start(
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(12);
-    let mut head_resp_result = match tokio::time::timeout(Duration::from_secs(prewarm_timeout_secs), build_head_req().send()).await {
+    let mut head_resp_result = match tokio::time::timeout(
+        Duration::from_secs(prewarm_timeout_secs),
+        build_head_req(initial_dial_url).send(),
+    )
+    .await
+    {
         Ok(res) => res,
         Err(_) => {
-            METRICS.prewarms_failed.fetch_add(1, Ordering::Relaxed);
-            warn!(%original_url, timeout_secs = prewarm_timeout_secs, "[FAST-START] Pre-warm head request timed out");
-            crate::stream::record_upstream_timeout("fast-start head request timed out");
-            crate::stream::STREAM_LIVENESS_CACHE.insert(
-                original_url.to_string(),
-                crate::stream::LivenessEntry::new_rate_limited_or_timeout(),
-            );
-            notify_guard.notify_waiters();
-            return false;
+            if cached_direct_url.is_some() {
+                warn!(
+                    %original_url,
+                    dial_url = %initial_dial_url,
+                    "[FAST-START] Cached direct_url head request timed out; falling back to original URL"
+                );
+                match tokio::time::timeout(
+                    Duration::from_secs(prewarm_timeout_secs),
+                    build_head_req(original_url).send(),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        METRICS.prewarms_failed.fetch_add(1, Ordering::Relaxed);
+                        warn!(%original_url, timeout_secs = prewarm_timeout_secs, "[FAST-START] Pre-warm head request timed out");
+                        crate::stream::record_upstream_timeout("fast-start head request timed out");
+                        crate::stream::STREAM_LIVENESS_CACHE.insert(
+                            original_url.to_string(),
+                            crate::stream::LivenessEntry::new_rate_limited_or_timeout(),
+                        );
+                        notify_guard.notify_waiters();
+                        return false;
+                    }
+                }
+            } else {
+                METRICS.prewarms_failed.fetch_add(1, Ordering::Relaxed);
+                warn!(%original_url, timeout_secs = prewarm_timeout_secs, "[FAST-START] Pre-warm head request timed out");
+                crate::stream::record_upstream_timeout("fast-start head request timed out");
+                crate::stream::STREAM_LIVENESS_CACHE.insert(
+                    original_url.to_string(),
+                    crate::stream::LivenessEntry::new_rate_limited_or_timeout(),
+                );
+                notify_guard.notify_waiters();
+                return false;
+            }
         }
     };
 
+    // If we dialed a cached direct_url and it failed or returned a non-200/206 status
+    // (e.g. expired CDN token), immediately fall back to dialing original_url.
+    let mut fell_back_to_original = false;
+    if cached_direct_url.is_some() {
+        let direct_failed = match &head_resp_result {
+            Ok(resp) => !matches!(resp.status(), StatusCode::PARTIAL_CONTENT | StatusCode::OK),
+            Err(_) => true,
+        };
+        if direct_failed {
+            warn!(
+                %original_url,
+                dial_url = %initial_dial_url,
+                "[FAST-START] Cached direct_url rejected/failed; falling back to original URL"
+            );
+            fell_back_to_original = true;
+            if let Ok(res) = tokio::time::timeout(
+                Duration::from_secs(prewarm_timeout_secs),
+                build_head_req(original_url).send(),
+            )
+            .await
+            {
+                head_resp_result = res;
+            }
+        }
+    }
+
     // Retry once on ephemeral 502 Bad Gateway or transient connection error
-    let should_retry = match &head_resp_result {
-        Ok(resp) => resp.status() == StatusCode::BAD_GATEWAY,
-        Err(e) => !e.is_timeout(),
-    };
+    let should_retry = !fell_back_to_original
+        && match &head_resp_result {
+            Ok(resp) => resp.status() == StatusCode::BAD_GATEWAY,
+            Err(e) => !e.is_timeout(),
+        };
     if should_retry {
         warn!(%original_url, "[FAST-START] Pre-warm head request encountered 502/network glitch; retrying once after 500ms");
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if let Ok(res) = tokio::time::timeout(Duration::from_secs(prewarm_timeout_secs), build_head_req().send()).await {
+        if let Ok(res) = tokio::time::timeout(
+            Duration::from_secs(prewarm_timeout_secs),
+            build_head_req(original_url).send(),
+        )
+        .await
+        {
             head_resp_result = res;
         }
     }
@@ -2861,6 +2942,104 @@ mod tests {
             calculate_fast_start_head_size(opaque_url, episode_size_6gb, stream_info_is_4k_hint(&si_1080p)),
             32 * 1024 * 1024
         );
+    }
+
+    #[tokio::test]
+    async fn prewarm_reuses_cached_liveness_direct_url_and_falls_back_on_error() {
+        use axum::{routing::get, Router};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let _lock = TEST_LOCK.lock().await;
+        let orig_hits = Arc::new(AtomicUsize::new(0));
+        let cdn_hits = Arc::new(AtomicUsize::new(0));
+        let fail_cdn = Arc::new(AtomicBool::new(false));
+
+        let orig_hits_c = orig_hits.clone();
+        let cdn_hits_c = cdn_hits.clone();
+        let fail_cdn_c = fail_cdn.clone();
+
+        let app = Router::new()
+            .route(
+                "/orig.mkv",
+                get(move || {
+                    let hits = orig_hits_c.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_RANGE, "bytes 0-15/10485760"),
+                                (header::CONTENT_TYPE, "video/x-matroska"),
+                            ],
+                            "0123456789abcdef",
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/cdn.mkv",
+                get(move || {
+                    let hits = cdn_hits_c.clone();
+                    let fail = fail_cdn_c.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if fail.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                [(header::CONTENT_RANGE, ""), (header::CONTENT_TYPE, "text/plain")],
+                                "expired",
+                            );
+                        }
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_RANGE, "bytes 0-15/10485760"),
+                                (header::CONTENT_TYPE, "video/x-matroska"),
+                            ],
+                            "0123456789abcdef",
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let orig_url = format!("http://{}/orig.mkv", addr);
+        let cdn_url = format!("http://{}/cdn.mkv", addr);
+
+        // Case 1: Fresh direct_url in STREAM_LIVENESS_CACHE -> prewarm dials CDN directly (0 hits to /orig.mkv).
+        FAST_START_CACHE.invalidate(&orig_url);
+        crate::stream::STREAM_LIVENESS_CACHE.insert(
+            orig_url.clone(),
+            crate::stream::LivenessEntry::new_alive_with_direct_url(cdn_url.clone()),
+        );
+        let empty_headers = std::collections::HashMap::new();
+        assert!(
+            prewarm_fast_start(None, &orig_url, &empty_headers, PrewarmPriority::High, Some(10 * 1024 * 1024), None).await
+        );
+        assert_eq!(orig_hits.load(Ordering::SeqCst), 0, "should skip original URL when cached direct_url works");
+        assert!(cdn_hits.load(Ordering::SeqCst) >= 1, "should dial cached direct_url");
+
+        // Case 2: Cached direct_url returns 403 (expired token) -> falls back to /orig.mkv automatically.
+        FAST_START_CACHE.invalidate(&orig_url);
+        fail_cdn.store(true, Ordering::SeqCst);
+        crate::stream::STREAM_LIVENESS_CACHE.insert(
+            orig_url.clone(),
+            crate::stream::LivenessEntry::new_alive_with_direct_url(cdn_url.clone()),
+        );
+        assert!(
+            prewarm_fast_start(None, &orig_url, &empty_headers, PrewarmPriority::High, Some(10 * 1024 * 1024), None).await
+        );
+        assert!(orig_hits.load(Ordering::SeqCst) >= 1, "must fall back to original URL when cached direct_url fails");
+
+        FAST_START_CACHE.invalidate(&orig_url);
+        crate::stream::STREAM_LIVENESS_CACHE.invalidate(&orig_url);
+        server_task.abort();
     }
 
     #[tokio::test]

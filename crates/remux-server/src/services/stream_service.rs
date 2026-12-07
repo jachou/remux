@@ -2020,6 +2020,7 @@ static RECENT_PREEMPTIVE_PROBES: std::sync::LazyLock<
     dashmap::DashMap<(Uuid, Option<Uuid>), (std::time::Instant, bool)>,
 > = std::sync::LazyLock::new(dashmap::DashMap::new);
 const PREEMPTIVE_PROBE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+const PREEMPTIVE_PROBE_WARM_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
 
 fn record_recent_preemptive_probe(item_id: Uuid, user_id: Option<Uuid>, ram_warmed: bool) {
     let now = std::time::Instant::now();
@@ -2030,9 +2031,13 @@ fn record_recent_preemptive_probe(item_id: Uuid, user_id: Option<Uuid>, ram_warm
     }
     let key = (item_id, user_id);
     let effective_ram_warmed = ram_warmed
-        || RECENT_PREEMPTIVE_PROBES
-            .get(&key)
-            .is_some_and(|e| e.1 && e.0.elapsed() < PREEMPTIVE_PROBE_COOLDOWN);
+        || RECENT_PREEMPTIVE_PROBES.get(&key).is_some_and(|e| {
+            e.1 && (e.0.elapsed() < PREEMPTIVE_PROBE_COOLDOWN
+                || crate::fast_start::is_item_cached_and_fresh(
+                    item_id,
+                    PREEMPTIVE_PROBE_WARM_COOLDOWN,
+                ))
+        });
     RECENT_PREEMPTIVE_PROBES.insert(key, (now, effective_ram_warmed));
 }
 
@@ -2149,7 +2154,17 @@ pub fn spawn_preemptive_probe_with_opts(
         if let Some(entry) = RECENT_PREEMPTIVE_PROBES.get(&(item_id, user_id)) {
             let (last_ok, ram_warmed) = *entry;
             let needs_ram_upgrade = opts.allow_ram_prewarm && !ram_warmed;
-            if !needs_ram_upgrade && last_ok.elapsed() < PREEMPTIVE_PROBE_COOLDOWN {
+            let cooldown = if ram_warmed
+                && crate::fast_start::is_item_cached_and_fresh(
+                    item_id,
+                    PREEMPTIVE_PROBE_WARM_COOLDOWN,
+                )
+            {
+                PREEMPTIVE_PROBE_WARM_COOLDOWN
+            } else {
+                PREEMPTIVE_PROBE_COOLDOWN
+            };
+            if !needs_ram_upgrade && last_ok.elapsed() < cooldown {
                 tracing::debug!(%item_id, "preemptive probe completed recently, skipping duplicate spawn");
                 return;
             }
@@ -3975,6 +3990,70 @@ mod tests {
         );
 
         // Cleanup cooldown state.
+        super::clear_recent_preemptive_probe(unique_item_id);
+    }
+
+    #[tokio::test]
+    async fn ram_warmed_item_uses_five_minute_cooldown() {
+        use crate::integration_test::authenticated_server;
+        use std::sync::atomic::Ordering;
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let unique_item_id = Uuid::new_v4();
+        let test_url = format!("http://127.0.0.1:9999/warm-cooldown-{}.mkv", unique_item_id);
+
+        // Seed FAST_START_CACHE with a fresh RAM buffer for this item.
+        crate::fast_start::FAST_START_CACHE.insert(
+            test_url.clone(),
+            crate::fast_start::FastStartEntry {
+                item_id: Some(unique_item_id),
+                original_url: test_url.clone(),
+                direct_cdn_url: test_url.clone(),
+                total_size: 16,
+                head_bytes: bytes::Bytes::from_static(b"0123456789abcdef"),
+                tail_bytes: None,
+                resume_buffer: None,
+                content_type: "video/x-matroska".to_string(),
+                created_at: std::time::Instant::now(),
+            },
+        );
+
+        // Pretend the probe completed 60 seconds ago (> 30s default cooldown, < 300s warm cooldown).
+        super::RECENT_PREEMPTIVE_PROBES.insert(
+            (unique_item_id, None),
+            (
+                std::time::Instant::now() - std::time::Duration::from_secs(60),
+                true,
+            ),
+        );
+
+        let before = super::PREEMPTIVE_PROBES_DISPATCHED.load(Ordering::Relaxed);
+        super::spawn_preemptive_probe_with_opts(
+            ctx,
+            unique_item_id,
+            None,
+            super::PreemptiveProbeOpts::default(),
+        );
+        assert_eq!(
+            super::PREEMPTIVE_PROBES_DISPATCHED.load(Ordering::Relaxed),
+            before,
+            "RAM-warmed item should skip duplicate probe for 5 minutes"
+        );
+
+        // Once evicted from FAST_START_CACHE, the 60s-old entry falls back to the 30s cooldown and re-dispatches.
+        crate::fast_start::FAST_START_CACHE.invalidate(&test_url);
+        super::spawn_preemptive_probe_with_opts(
+            ctx,
+            unique_item_id,
+            None,
+            super::PreemptiveProbeOpts::default(),
+        );
+        assert!(
+            super::PREEMPTIVE_PROBES_DISPATCHED.load(Ordering::Relaxed) > before,
+            "evicted item must fall back to 30s cooldown and re-warm"
+        );
+
         super::clear_recent_preemptive_probe(unique_item_id);
     }
 }

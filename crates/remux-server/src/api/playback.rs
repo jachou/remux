@@ -1307,9 +1307,11 @@ pub async fn items_file(
     let mut response = videos_stream_inner(
         headers,
         state,
-        session
-            .user
-            .id,
+        Some(
+            session
+                .user
+                .id,
+        ),
         Some(
             session
                 .device
@@ -1373,6 +1375,24 @@ async fn best_effort_caller(
     (admin_id, Some(format!("apikey-{token}")))
 }
 
+/// Resolve caller identity for direct media stream endpoints.
+/// Remote clients (e.g. Cloudflare / reverse-proxy headers) must always
+/// authenticate, while local LAN clients (such as Jellyfin Android TV's
+/// ExoPlayer, which omits `Authorization`/`ApiKey` on `/videos/{id}/stream`)
+/// are allowed to stream without credentials.
+async fn resolve_media_stream_caller(
+    headers: &headers::HeaderMap,
+    state: &AppState,
+    jfauth: &auth::JellyfinAuthHeader,
+) -> Result<(Option<Uuid>, Option<String>)> {
+    let (user_id, device_id) = best_effort_caller(state, jfauth).await;
+    if user_id.is_none() && crate::fast_start::is_remote_client(headers) {
+        return Err(anyhow::anyhow!("Authentication required"))
+            .context_unauthorized("Authentication required");
+    }
+    Ok((user_id, device_id))
+}
+
 /// # Static
 ///
 /// If the `static_` query parameter is set to `true`, the response will be a static
@@ -1385,8 +1405,7 @@ pub async fn audio_stream(
     Path(id): Path<Uuid>,
     Query(q): Query<api::VideoStreamQuery>,
 ) -> Result<impl IntoResponse> {
-    let (user_id, device_id) = best_effort_caller(&state, &jfauth).await;
-    let user_id = user_id.context_unauthorized("Authentication required")?;
+    let (user_id, device_id) = resolve_media_stream_caller(&headers, &state, &jfauth).await?;
     videos_stream_inner(headers, state, user_id, device_id, id, q).await
 }
 
@@ -1403,8 +1422,7 @@ pub async fn audio_stream_by_container(
     {
         q.container = Some(container);
     }
-    let (user_id, device_id) = best_effort_caller(&state, &jfauth).await;
-    let user_id = user_id.context_unauthorized("Authentication required")?;
+    let (user_id, device_id) = resolve_media_stream_caller(&headers, &state, &jfauth).await?;
     videos_stream_inner(headers, state, user_id, device_id, id, q).await
 }
 
@@ -1416,8 +1434,7 @@ pub async fn videos_stream(
     Path(id): Path<Uuid>,
     Query(q): Query<api::VideoStreamQuery>,
 ) -> Result<impl IntoResponse> {
-    let (user_id, device_id) = best_effort_caller(&state, &jfauth).await;
-    let user_id = user_id.context_unauthorized("Authentication required")?;
+    let (user_id, device_id) = resolve_media_stream_caller(&headers, &state, &jfauth).await?;
     videos_stream_inner(headers, state, user_id, device_id, id, q).await
 }
 
@@ -1434,8 +1451,7 @@ pub async fn videos_stream_by_container(
     {
         q.container = Some(container);
     }
-    let (user_id, device_id) = best_effort_caller(&state, &jfauth).await;
-    let user_id = user_id.context_unauthorized("Authentication required")?;
+    let (user_id, device_id) = resolve_media_stream_caller(&headers, &state, &jfauth).await?;
     videos_stream_inner(headers, state, user_id, device_id, id, q).await
 }
 
@@ -1503,19 +1519,23 @@ fn can_serve_mkv_source_directly(
 async fn videos_stream_inner(
     headers: headers::HeaderMap,
     state: AppState,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     device_id: Option<String>,
     id: Uuid,
     q: api::VideoStreamQuery,
 ) -> Result<impl IntoResponse> {
     let device_id = device_id.or(q.device_id.clone());
-    let user = db::User::get_by_id(
-        &state
-            .ctx
-            .db,
-        &user_id,
-    )
-    .await?;
+    let user = if let Some(uid) = user_id {
+        db::User::get_by_id(
+            &state
+                .ctx
+                .db,
+            &uid,
+        )
+        .await?
+    } else {
+        None
+    };
     if user
         .as_ref()
         .is_some_and(|u| u.is_disabled())
@@ -1542,7 +1562,7 @@ async fn videos_stream_inner(
         id,
         requested_id,
         device_id.as_deref(),
-        Some(user_id),
+        user_id,
     )
     .await;
 
@@ -6422,21 +6442,34 @@ mod tests {
         let (server, _guard, _token) = authenticated_server().await;
         let id = uuid::Uuid::new_v4();
 
+        // Remote requests (e.g. Cloudflare / reverse proxy) without auth must still be rejected.
         server
             .get(&format!("/videos/{id}/stream"))
+            .add_header("CF-Connecting-IP", "203.0.113.42")
             .expect_failure()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
         server
             .get(&format!("/videos/{id}/stream.mkv"))
+            .add_header("CF-Connecting-IP", "203.0.113.42")
             .expect_failure()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
         server
             .get(&format!("/audio/{id}/stream"))
+            .add_header("CF-Connecting-IP", "203.0.113.42")
             .expect_failure()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
+
+        // Local LAN requests without auth are allowed (needed for Jellyfin Android TV ExoPlayer).
+        let lan_resp = server
+            .get(&format!("/videos/{id}/stream?static=true"))
+            .expect_failure()
+            .await;
+        assert_ne!(lan_resp.status_code(), StatusCode::UNAUTHORIZED);
+
+        // Bitrate test always requires auth even on LAN.
         server
             .get("/playback/bitratetest?size=1024")
             .expect_failure()
