@@ -428,7 +428,7 @@ pub fn handle_progress_if_in_group(
                     item_id: group.current_playlist_item_id(),
                     pos,
                 })
-            } else if group.state == GroupStateType::Paused && !is_paused && was_paused {
+            } else if group.state == GroupStateType::Paused && !is_paused {
                 let pos = position_ticks
                     .unwrap_or_else(|| group.current_position_ticks(now))
                     .max(0);
