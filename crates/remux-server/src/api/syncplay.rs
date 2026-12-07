@@ -1058,22 +1058,38 @@ pub async fn syncplay_seek(
             return Ok(StatusCode::NO_CONTENT);
         };
         let pos = req.position_ticks.max(0);
-        let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
-        let when = now + Duration::milliseconds(lead);
+        let was_playing = matches!(
+            group.state,
+            GroupStateType::Playing | GroupStateType::Waiting
+        );
         group.position_ticks = pos;
-        group.position_updated_at = when;
+        group.position_updated_at = now;
+        if was_playing {
+            group.state = GroupStateType::Waiting;
+            for p in group.participants.values_mut() {
+                p.is_ready = false;
+            }
+        }
         group.last_updated_at = now;
         (
             group_id,
             group.participant_device_ids(),
             group.current_playlist_item_id(),
             pos,
-            when,
-            group.state,
+            was_playing,
         )
     };
 
-    let (group_id, devices, item_id, pos, when, group_state) = update;
+    let (group_id, devices, item_id, pos, was_playing) = update;
+    if was_playing {
+        send_group_update(
+            &state,
+            &devices,
+            group_id,
+            "StateUpdate",
+            json!({ "State": GroupStateType::Waiting, "Reason": "Seek" }),
+        );
+    }
     send_playback_command(
         &state,
         &devices,
@@ -1081,20 +1097,58 @@ pub async fn syncplay_seek(
         item_id,
         "Seek",
         Some(pos),
-        when,
+        now,
         now,
     );
-    if group_state == GroupStateType::Playing {
-        send_playback_command(
-            &state,
-            &devices,
-            group_id,
-            item_id,
-            "Unpause",
-            Some(pos),
-            when,
-            now,
-        );
+    if was_playing {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            let now_bg = Utc::now();
+            let auto_start = {
+                let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(group) = mgr.groups.get_mut(&group_id) else {
+                    return;
+                };
+                if group.state != GroupStateType::Waiting || group.last_updated_at != now {
+                    return;
+                }
+                for p in group.participants.values_mut() {
+                    p.is_ready = true;
+                }
+                let p_ticks = group.position_ticks;
+                let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
+                let when = now_bg + Duration::milliseconds(lead);
+                group.position_updated_at = when;
+                group.state = GroupStateType::Playing;
+                group.last_updated_at = now_bg;
+                Some((
+                    group.participant_device_ids(),
+                    group.current_playlist_item_id(),
+                    p_ticks,
+                    when,
+                ))
+            };
+            if let Some((devs, pl_id, p_ticks, when)) = auto_start {
+                send_group_update(
+                    &state_bg,
+                    &devs,
+                    group_id,
+                    "StateUpdate",
+                    json!({ "State": GroupStateType::Playing, "Reason": "Ready" }),
+                );
+                send_playback_command(
+                    &state_bg,
+                    &devs,
+                    group_id,
+                    pl_id,
+                    "Unpause",
+                    Some(p_ticks),
+                    when,
+                    now_bg,
+                );
+            }
+        });
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1220,14 +1274,9 @@ pub async fn syncplay_ready(
                 .unwrap_or_else(|| group.current_position_ticks(now));
             let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
             let when = now + Duration::milliseconds(lead);
-            let want_playing = req.is_playing.unwrap_or(true);
             group.position_ticks = pos;
             group.position_updated_at = when;
-            group.state = if want_playing {
-                GroupStateType::Playing
-            } else {
-                GroupStateType::Paused
-            };
+            group.state = GroupStateType::Playing;
             group.last_updated_at = now;
             Some((
                 group_id,
@@ -1235,33 +1284,40 @@ pub async fn syncplay_ready(
                 group.current_playlist_item_id(),
                 pos,
                 when,
-                group.state,
+            ))
+        } else if group.state == GroupStateType::Playing {
+            // Answer a late joiner's Ready while already Playing with the
+            // group's unchanged sync point so it unpauses in lockstep.
+            Some((
+                group_id,
+                vec![device_id.clone()],
+                group.current_playlist_item_id(),
+                group.position_ticks,
+                group.position_updated_at,
             ))
         } else {
             None
         }
     };
 
-    if let Some((group_id, devices, item_id, pos, when, new_state)) = resume {
+    if let Some((group_id, devices, item_id, pos, when)) = resume {
         send_group_update(
             &state,
             &devices,
             group_id,
             "StateUpdate",
-            json!({ "State": new_state, "Reason": "Ready" }),
+            json!({ "State": GroupStateType::Playing, "Reason": "Ready" }),
         );
-        if new_state == GroupStateType::Playing {
-            send_playback_command(
-                &state,
-                &devices,
-                group_id,
-                item_id,
-                "Unpause",
-                Some(pos),
-                when,
-                now,
-            );
-        }
+        send_playback_command(
+            &state,
+            &devices,
+            group_id,
+            item_id,
+            "Unpause",
+            Some(pos),
+            when,
+            now,
+        );
     }
     Ok(StatusCode::NO_CONTENT)
 }
