@@ -1507,6 +1507,63 @@ pub async fn syncplay_buffering(
         now,
         now,
     );
+
+    // Safety fallback: never stay stuck in Waiting forever if Buffering overwrote
+    // SetNewQueue/Seek's last_updated_at or a client never sends Ready.
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let now_bg = Utc::now();
+        let auto_start = {
+            let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(group) = mgr.groups.get_mut(&group_id) else {
+                return;
+            };
+            if group.state != GroupStateType::Waiting || group.last_updated_at != now {
+                return;
+            }
+            for p in group.participants.values_mut() {
+                p.is_ready = true;
+            }
+            let p_ticks = group.position_ticks;
+            let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
+            let when = now_bg + Duration::milliseconds(lead);
+            group.position_updated_at = when;
+            group.state = GroupStateType::Playing;
+            group.last_updated_at = now_bg;
+            Some((
+                group.participant_device_ids(),
+                group.current_playlist_item_id(),
+                p_ticks,
+                when,
+            ))
+        };
+        if let Some((devs, pl_id, p_ticks, when)) = auto_start {
+            info!(
+                %group_id,
+                pos_ms = p_ticks / 10_000,
+                when = %when,
+                "SyncPlay Buffering 4s fallback -> broadcasting Unpause"
+            );
+            send_group_update(
+                &state_bg,
+                &devs,
+                group_id,
+                "StateUpdate",
+                json!({ "State": GroupStateType::Playing, "Reason": "Ready" }),
+            );
+            send_playback_command(
+                &state_bg,
+                &devs,
+                group_id,
+                pl_id,
+                "Unpause",
+                Some(p_ticks),
+                when,
+                now_bg,
+            );
+        }
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 
