@@ -35,6 +35,8 @@ pub enum SessionMessageType {
     SessionsStart,
     SessionsStop,
     KeepAlive,
+    SyncPlayCommand,
+    SyncPlayGroupUpdate,
     #[serde(other)]
     Other,
 }
@@ -96,6 +98,14 @@ pub enum WsEvent {
         device_id: String,
         data: serde_json::Value,
     },
+    SyncPlayCommand {
+        device_id: String,
+        data: serde_json::Value,
+    },
+    SyncPlayGroupUpdate {
+        device_id: String,
+        data: serde_json::Value,
+    },
 }
 
 pub async fn ws_handler(
@@ -149,6 +159,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
                     }
                     Some(Ok(Message::Close(_))) | None => {
                         debug!(device_id = %my_device_id, "WS connection closed");
+                        crate::api::syncplay::handle_device_disconnect(&state, &my_device_id);
                         return;
                     }
                     _ => {}
@@ -250,7 +261,24 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
                     Ok(WsEvent::RemotePlay { device_id, .. }) => {
                         info!(target = %device_id, me = %my_device_id, "RemotePlay not for this connection");
                     }
-                    Ok(WsEvent::RemotePlaystate { .. } | WsEvent::RemoteCommand { .. }) => {}
+                    Ok(WsEvent::SyncPlayCommand { device_id, data }) if device_id == my_device_id => {
+                        debug!(device_id = %device_id, "delivering SyncPlayCommand to WS client");
+                        if !send_msg(&mut socket, SessionMessageType::SyncPlayCommand, Some(data)).await {
+                            return;
+                        }
+                    }
+                    Ok(WsEvent::SyncPlayGroupUpdate { device_id, data }) if device_id == my_device_id => {
+                        debug!(device_id = %device_id, "delivering SyncPlayGroupUpdate to WS client");
+                        if !send_msg(&mut socket, SessionMessageType::SyncPlayGroupUpdate, Some(data)).await {
+                            return;
+                        }
+                    }
+                    Ok(
+                        WsEvent::RemotePlaystate { .. }
+                        | WsEvent::RemoteCommand { .. }
+                        | WsEvent::SyncPlayCommand { .. }
+                        | WsEvent::SyncPlayGroupUpdate { .. },
+                    ) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }

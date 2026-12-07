@@ -223,9 +223,7 @@ pub fn db_user_to_dto(data_dir: &std::path::Path, user: db::User) -> UserDto {
     if user.is_admin {
         policy.enable_collection_management = true;
     }
-    // SyncPlay requires group lifecycle, playback commands, and websocket
-    // coordination. Do not advertise it while those server APIs are absent.
-    policy.sync_play_access = SyncPlayUserAccessType::None;
+    policy.sync_play_access = SyncPlayUserAccessType::CreateAndJoinGroups;
     let defaults = UserPolicy::default();
     macro_rules! default_if_empty {
         ($field:ident) => {

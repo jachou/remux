@@ -431,14 +431,6 @@ pub async fn system_endpoint(
     })))
 }
 
-#[get("/syncplay/list")]
-pub async fn syncplay_list(
-    State(_state): State<AppState>,
-    _session: auth::AuthSession,
-) -> Result<impl IntoResponse> {
-    Ok(Json(Vec::<serde_json::Value>::new()))
-}
-
 #[route("/quickconnect/enabled", method = "GET", method = "POST")]
 pub async fn quickconnect_enabled(
     State(state): State<AppState>,

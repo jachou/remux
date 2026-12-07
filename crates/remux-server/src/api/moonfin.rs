@@ -230,7 +230,7 @@ pub async fn moonfin_settings_stream(
     let rx = SETTINGS_EVENTS.subscribe();
     let initial = tokio_stream::once(Ok(Event::default().comment("connected")));
     let updates = BroadcastStream::new(rx).filter_map(move |msg| match msg {
-        Ok(uid) if uid == user_id => Some(Ok(Event::default().data(r#"{"type":"settings_updated"}"#))),
+        Ok(uid) if uid == user_id => Some(Ok(Event::default().data(r#"{"type":"settingsUpdated"}"#))),
         _ => None,
     });
     Ok(Sse::new(initial.chain(updates)).keep_alive(
