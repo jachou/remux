@@ -906,6 +906,9 @@ pub async fn syncplay_pause(
         let Some(group) = mgr.groups.get_mut(&group_id) else {
             return Ok(StatusCode::NO_CONTENT);
         };
+        if group.state == GroupStateType::Paused {
+            return Ok(StatusCode::NO_CONTENT);
+        }
         let pos = group.current_position_ticks(now);
         group.position_ticks = pos;
         group.position_updated_at = now;
@@ -956,6 +959,9 @@ pub async fn syncplay_unpause(
         let Some(group) = mgr.groups.get_mut(&group_id) else {
             return Ok(StatusCode::NO_CONTENT);
         };
+        if group.state == GroupStateType::Playing {
+            return Ok(StatusCode::NO_CONTENT);
+        }
         let pos = group.current_position_ticks(now);
         let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
         let when = now + Duration::milliseconds(lead);
