@@ -122,6 +122,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, session: AuthSess
         .id
         .clone();
     info!(device_id = %my_device_id, "WS connection opened");
+    crate::api::syncplay::handle_device_connect(&my_device_id);
     let mut event_rx = state
         .ctx
         .ws_tx

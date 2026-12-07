@@ -20,6 +20,14 @@ use uuid::Uuid;
 use crate::{AppState, db::auth, ws::WsEvent};
 
 const SYNC_LEAD_TIME_MS: i64 = 500;
+const DISCONNECT_GRACE_SECS: u64 = 15;
+
+fn serialize_simple_uuid<S>(id: &Uuid, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&id.simple().to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GroupStateType {
@@ -32,6 +40,7 @@ pub enum GroupStateType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct QueueItem {
+    #[serde(serialize_with = "serialize_simple_uuid")]
     pub item_id: Uuid,
     pub playlist_item_id: Uuid,
 }
@@ -155,6 +164,7 @@ impl SyncPlayGroup {
 struct SyncPlayManager {
     groups: HashMap<Uuid, SyncPlayGroup>,
     device_to_group: HashMap<String, Uuid>,
+    disconnected_at: HashMap<String, DateTime<Utc>>,
 }
 
 static MANAGER: LazyLock<Mutex<SyncPlayManager>> =
@@ -339,18 +349,48 @@ fn leave_group_locked(
     Some((group_id, username, remaining_devices, empty))
 }
 
-/// Called by WebSocket disconnect handler so dropped devices leave SyncPlay cleanly.
+/// Called by WebSocket connect handler to cancel any pending disconnect grace timer.
+pub fn handle_device_connect(device_id: &str) {
+    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    mgr.disconnected_at.remove(device_id);
+}
+
+/// Called by WebSocket disconnect handler so dropped devices leave SyncPlay cleanly
+/// after a short grace period (allowing transient Wi-Fi / WireGuard / iOS blips to reconnect).
 pub fn handle_device_disconnect(state: &AppState, device_id: &str) {
-    let left = {
+    let now = Utc::now();
+    let in_group = {
         let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-        leave_group_locked(&mut mgr, device_id)
-    };
-    if let Some((group_id, username, remaining, _empty)) = left {
-        info!(%group_id, %device_id, %username, "SyncPlay participant disconnected");
-        if !remaining.is_empty() {
-            send_group_update(state, &remaining, group_id, "UserLeft", json!(username));
+        if mgr.device_to_group.contains_key(device_id) {
+            mgr.disconnected_at.insert(device_id.to_string(), now);
+            true
+        } else {
+            false
         }
+    };
+    if !in_group {
+        return;
     }
+
+    let state_bg = state.clone();
+    let dev = device_id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(DISCONNECT_GRACE_SECS)).await;
+        let left = {
+            let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+            if mgr.disconnected_at.get(&dev) != Some(&now) {
+                return;
+            }
+            mgr.disconnected_at.remove(&dev);
+            leave_group_locked(&mut mgr, &dev)
+        };
+        if let Some((group_id, username, remaining, _empty)) = left {
+            info!(%group_id, device_id = %dev, %username, "SyncPlay participant disconnected (grace expired)");
+            if !remaining.is_empty() {
+                send_group_update(&state_bg, &remaining, group_id, "UserLeft", json!(username));
+            }
+        }
+    });
 }
 
 /// Log client playback progress + drift vs. the SyncPlay group clock when in a group,
@@ -408,9 +448,10 @@ pub fn handle_progress_if_in_group(
         );
 
         let is_tvos = app_name.eq_ignore_ascii_case("Moonfin for tvOS");
-        let settled = (now - group.last_updated_at).num_milliseconds() >= 1500;
-        if is_tvos && settled {
+        let elapsed_since_update_ms = (now - group.last_updated_at).num_milliseconds();
+        if is_tvos {
             if group.state == GroupStateType::Playing
+                && elapsed_since_update_ms >= 4000
                 && is_paused
                 && !was_paused
                 && drift_ms.unwrap_or(0) <= 500
@@ -428,11 +469,16 @@ pub fn handle_progress_if_in_group(
                     item_id: group.current_playlist_item_id(),
                     pos,
                 })
-            } else if group.state == GroupStateType::Paused && !is_paused {
-                let pos = position_ticks
+            } else if group.state == GroupStateType::Paused
+                && elapsed_since_update_ms >= 3000
+                && !is_paused
+                && (was_paused || client_pos_ms.is_some_and(|c| c > group_pos_ms + 1500))
+            {
+                let base_pos = position_ticks
                     .unwrap_or_else(|| group.current_position_ticks(now))
                     .max(0);
                 let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
+                let pos = base_pos + lead * 10_000;
                 let when = now + Duration::milliseconds(lead);
                 group.position_ticks = pos;
                 group.position_updated_at = when;
@@ -759,20 +805,32 @@ pub async fn syncplay_set_new_queue(
         let Some(group) = mgr.groups.get_mut(&group_id) else {
             return Ok(StatusCode::NO_CONTENT);
         };
-        group.queue = req
-            .playing_queue
+        // Cap large TV season queues (e.g. 22 episodes) to a window around the
+        // playing item (prev + current + next 2) so joining clients don't stall
+        // fetching MediaSources for an entire season in parallel.
+        let (sliced_queue, adjusted_pos) = if req.playing_queue.len() > 5 {
+            let len = req.playing_queue.len();
+            let pos = (req.playing_item_position.clamp(0, (len as i32) - 1)) as usize;
+            let start = pos.saturating_sub(1);
+            let end = (pos + 3).min(len);
+            (req.playing_queue[start..end].to_vec(), (pos - start) as i32)
+        } else {
+            let pos = if req.playing_queue.is_empty() {
+                -1
+            } else {
+                req.playing_item_position
+                    .clamp(0, (req.playing_queue.len() as i32) - 1)
+            };
+            (req.playing_queue, pos)
+        };
+        group.queue = sliced_queue
             .into_iter()
             .map(|item_id| QueueItem {
                 item_id,
                 playlist_item_id: Uuid::new_v4(),
             })
             .collect();
-        group.playing_item_position = if group.queue.is_empty() {
-            -1
-        } else {
-            req.playing_item_position
-                .clamp(0, (group.queue.len() as i32) - 1)
-        };
+        group.playing_item_position = adjusted_pos;
         group.position_ticks = req.start_position_ticks.max(0);
         group.position_updated_at = now;
         group.state = if group.queue.is_empty() {
@@ -1361,6 +1419,11 @@ pub async fn syncplay_stop(
         let Some(group) = mgr.groups.get_mut(&group_id) else {
             return Ok(StatusCode::NO_CONTENT);
         };
+        if group.state == GroupStateType::Idle
+            && (now - group.last_updated_at).num_milliseconds() < 1000
+        {
+            return Ok(StatusCode::NO_CONTENT);
+        }
         let item_id = group.current_playlist_item_id();
         group.state = GroupStateType::Idle;
         group.position_ticks = 0;
@@ -1556,6 +1619,7 @@ pub async fn syncplay_ping(
 ) -> Result<impl IntoResponse> {
     let device_id = session.device.id.clone();
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    mgr.disconnected_at.remove(&device_id);
     if let Some(&group_id) = mgr.device_to_group.get(&device_id) {
         if let Some(group) = mgr.groups.get_mut(&group_id) {
             if let Some(p) = group.participants.get_mut(&device_id) {
@@ -1574,6 +1638,7 @@ pub async fn syncplay_set_ignore_wait(
 ) -> Result<impl IntoResponse> {
     let device_id = session.device.id.clone();
     let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    mgr.disconnected_at.remove(&device_id);
     if let Some(&group_id) = mgr.device_to_group.get(&device_id) {
         if let Some(group) = mgr.groups.get_mut(&group_id) {
             if let Some(p) = group.participants.get_mut(&device_id) {
