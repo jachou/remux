@@ -353,6 +353,39 @@ pub fn handle_device_disconnect(state: &AppState, device_id: &str) {
     }
 }
 
+/// Log client playback progress + drift vs. the SyncPlay group clock when in a group.
+pub fn log_progress_if_in_group(
+    device_id: &str,
+    username: &str,
+    is_paused: bool,
+    was_paused: bool,
+    position_ticks: Option<i64>,
+) {
+    let now = Utc::now();
+    let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&group_id) = mgr.device_to_group.get(device_id) else {
+        return;
+    };
+    let Some(group) = mgr.groups.get(&group_id) else {
+        return;
+    };
+    let group_pos_ms = group.current_position_ticks(now) / 10_000;
+    let client_pos_ms = position_ticks.map(|t| t / 10_000);
+    let drift_ms = client_pos_ms.map(|c| c - group_pos_ms);
+    info!(
+        %group_id,
+        %username,
+        %device_id,
+        group_state = ?group.state,
+        is_paused,
+        was_paused,
+        client_pos_ms = ?client_pos_ms,
+        group_pos_ms,
+        drift_ms = ?drift_ms,
+        "SyncPlay progress"
+    );
+}
+
 #[get("/syncplay/list")]
 pub async fn syncplay_list(
     State(_state): State<AppState>,
@@ -962,6 +995,13 @@ pub async fn syncplay_pause(
     };
 
     let (group_id, devices, item_id, pos) = update;
+    info!(
+        %group_id,
+        username = %session.user.username,
+        %device_id,
+        pos_ms = pos / 10_000,
+        "SyncPlay Pause"
+    );
     send_group_update(
         &state,
         &devices,
@@ -1020,6 +1060,14 @@ pub async fn syncplay_unpause(
     };
 
     let (group_id, devices, item_id, pos, when) = update;
+    info!(
+        %group_id,
+        username = %session.user.username,
+        %device_id,
+        pos_ms = pos / 10_000,
+        when = %when,
+        "SyncPlay Unpause"
+    );
     send_group_update(
         &state,
         &devices,
@@ -1081,6 +1129,14 @@ pub async fn syncplay_seek(
     };
 
     let (group_id, devices, item_id, pos, was_playing) = update;
+    info!(
+        %group_id,
+        username = %session.user.username,
+        %device_id,
+        pos_ms = pos / 10_000,
+        was_playing,
+        "SyncPlay Seek"
+    );
     if was_playing {
         send_group_update(
             &state,
@@ -1228,6 +1284,13 @@ pub async fn syncplay_buffering(
     };
 
     let (group_id, devices, item_id, pos) = update;
+    info!(
+        %group_id,
+        username = %session.user.username,
+        %device_id,
+        pos_ms = pos / 10_000,
+        "SyncPlay Buffering"
+    );
     send_group_update(
         &state,
         &devices,
@@ -1269,15 +1332,23 @@ pub async fn syncplay_ready(
             p.is_ready = true;
         }
         if group.state == GroupStateType::Waiting && group.all_ready() {
-            let pos = req
-                .position_ticks
-                .unwrap_or_else(|| group.current_position_ticks(now));
+            let pos = group.position_ticks;
             let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
             let when = now + Duration::milliseconds(lead);
             group.position_ticks = pos;
             group.position_updated_at = when;
             group.state = GroupStateType::Playing;
             group.last_updated_at = now;
+            info!(
+                %group_id,
+                username = %session.user.username,
+                %device_id,
+                req_pos_ms = ?req.position_ticks.map(|t| t / 10_000),
+                req_is_playing = ?req.is_playing,
+                group_pos_ms = pos / 10_000,
+                when = %when,
+                "SyncPlay Ready -> all ready, broadcasting Unpause"
+            );
             Some((
                 group_id,
                 group.participant_device_ids(),
@@ -1286,6 +1357,15 @@ pub async fn syncplay_ready(
                 when,
             ))
         } else if group.state == GroupStateType::Playing {
+            info!(
+                %group_id,
+                username = %session.user.username,
+                %device_id,
+                req_pos_ms = ?req.position_ticks.map(|t| t / 10_000),
+                req_is_playing = ?req.is_playing,
+                group_pos_ms = group.position_ticks / 10_000,
+                "SyncPlay Ready while Playing -> echoing Unpause to caller"
+            );
             // Answer a late joiner's Ready while already Playing with the
             // group's unchanged sync point so it unpauses in lockstep.
             Some((
@@ -1296,6 +1376,16 @@ pub async fn syncplay_ready(
                 group.position_updated_at,
             ))
         } else {
+            info!(
+                %group_id,
+                username = %session.user.username,
+                %device_id,
+                state = ?group.state,
+                all_ready = group.all_ready(),
+                req_pos_ms = ?req.position_ticks.map(|t| t / 10_000),
+                req_is_playing = ?req.is_playing,
+                "SyncPlay Ready (still waiting or paused)"
+            );
             None
         }
     };

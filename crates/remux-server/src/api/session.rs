@@ -247,6 +247,13 @@ pub async fn report_playback_progress(
                 .id,
         )
         .is_some_and(|s| s.is_paused);
+    crate::api::syncplay::log_progress_if_in_group(
+        &session.device.id,
+        &session.user.username,
+        data.is_paused,
+        was_paused,
+        data.position_ticks,
+    );
     let effective_psid = data
         .play_session_id
         .clone()
