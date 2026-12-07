@@ -353,37 +353,173 @@ pub fn handle_device_disconnect(state: &AppState, device_id: &str) {
     }
 }
 
-/// Log client playback progress + drift vs. the SyncPlay group clock when in a group.
-pub fn log_progress_if_in_group(
+/// Log client playback progress + drift vs. the SyncPlay group clock when in a group,
+/// and work around Moonfin for tvOS's local-only play/pause (Moonfin-Core#2713) by
+/// mirroring tvOS pause/resume transitions to the group.
+pub fn handle_progress_if_in_group(
+    state: &AppState,
     device_id: &str,
     username: &str,
+    app_name: &str,
     is_paused: bool,
     was_paused: bool,
     position_ticks: Option<i64>,
 ) {
     let now = Utc::now();
-    let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&group_id) = mgr.device_to_group.get(device_id) else {
-        return;
+    enum AutoAction {
+        Pause {
+            group_id: Uuid,
+            devices: Vec<String>,
+            item_id: Uuid,
+            pos: i64,
+        },
+        Unpause {
+            group_id: Uuid,
+            devices: Vec<String>,
+            item_id: Uuid,
+            pos: i64,
+            when: DateTime<Utc>,
+        },
+    }
+
+    let action = {
+        let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&group_id) = mgr.device_to_group.get(device_id) else {
+            return;
+        };
+        let Some(group) = mgr.groups.get_mut(&group_id) else {
+            return;
+        };
+        let group_pos_ms = group.current_position_ticks(now) / 10_000;
+        let client_pos_ms = position_ticks.map(|t| t / 10_000);
+        let drift_ms = client_pos_ms.map(|c| c - group_pos_ms);
+        info!(
+            %group_id,
+            %username,
+            %device_id,
+            %app_name,
+            group_state = ?group.state,
+            is_paused,
+            was_paused,
+            client_pos_ms = ?client_pos_ms,
+            group_pos_ms,
+            drift_ms = ?drift_ms,
+            "SyncPlay progress"
+        );
+
+        let is_tvos = app_name.eq_ignore_ascii_case("Moonfin for tvOS");
+        let settled = (now - group.last_updated_at).num_milliseconds() >= 1500;
+        if is_tvos && settled {
+            if group.state == GroupStateType::Playing
+                && is_paused
+                && !was_paused
+                && drift_ms.unwrap_or(0) <= 500
+            {
+                let pos = position_ticks
+                    .unwrap_or_else(|| group.current_position_ticks(now))
+                    .max(0);
+                group.position_ticks = pos;
+                group.position_updated_at = now;
+                group.state = GroupStateType::Paused;
+                group.last_updated_at = now;
+                Some(AutoAction::Pause {
+                    group_id,
+                    devices: group.participant_device_ids(),
+                    item_id: group.current_playlist_item_id(),
+                    pos,
+                })
+            } else if group.state == GroupStateType::Paused && !is_paused && was_paused {
+                let pos = position_ticks
+                    .unwrap_or_else(|| group.current_position_ticks(now))
+                    .max(0);
+                let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
+                let when = now + Duration::milliseconds(lead);
+                group.position_ticks = pos;
+                group.position_updated_at = when;
+                group.state = GroupStateType::Playing;
+                group.last_updated_at = now;
+                Some(AutoAction::Unpause {
+                    group_id,
+                    devices: group.participant_device_ids(),
+                    item_id: group.current_playlist_item_id(),
+                    pos,
+                    when,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     };
-    let Some(group) = mgr.groups.get(&group_id) else {
-        return;
-    };
-    let group_pos_ms = group.current_position_ticks(now) / 10_000;
-    let client_pos_ms = position_ticks.map(|t| t / 10_000);
-    let drift_ms = client_pos_ms.map(|c| c - group_pos_ms);
-    info!(
-        %group_id,
-        %username,
-        %device_id,
-        group_state = ?group.state,
-        is_paused,
-        was_paused,
-        client_pos_ms = ?client_pos_ms,
-        group_pos_ms,
-        drift_ms = ?drift_ms,
-        "SyncPlay progress"
-    );
+
+    match action {
+        Some(AutoAction::Pause {
+            group_id,
+            devices,
+            item_id,
+            pos,
+        }) => {
+            info!(
+                %group_id,
+                %username,
+                %device_id,
+                pos_ms = pos / 10_000,
+                "SyncPlay auto-Pause from Moonfin tvOS progress workaround"
+            );
+            send_group_update(
+                state,
+                &devices,
+                group_id,
+                "StateUpdate",
+                json!({ "State": GroupStateType::Paused, "Reason": "Pause" }),
+            );
+            send_playback_command(
+                state,
+                &devices,
+                group_id,
+                item_id,
+                "Pause",
+                Some(pos),
+                now,
+                now,
+            );
+        }
+        Some(AutoAction::Unpause {
+            group_id,
+            devices,
+            item_id,
+            pos,
+            when,
+        }) => {
+            info!(
+                %group_id,
+                %username,
+                %device_id,
+                pos_ms = pos / 10_000,
+                when = %when,
+                "SyncPlay auto-Unpause from Moonfin tvOS progress workaround"
+            );
+            send_group_update(
+                state,
+                &devices,
+                group_id,
+                "StateUpdate",
+                json!({ "State": GroupStateType::Playing, "Reason": "Unpause" }),
+            );
+            send_playback_command(
+                state,
+                &devices,
+                group_id,
+                item_id,
+                "Unpause",
+                Some(pos),
+                when,
+                now,
+            );
+        }
+        None => {}
+    }
 }
 
 #[get("/syncplay/list")]
