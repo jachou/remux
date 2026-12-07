@@ -127,7 +127,7 @@ impl SyncPlayGroup {
             "Playlist": self.queue,
             "PlayingItemIndex": self.playing_item_position,
             "StartPositionTicks": self.current_position_ticks(now),
-            "IsPlaying": self.state == GroupStateType::Playing,
+            "IsPlaying": matches!(self.state, GroupStateType::Playing | GroupStateType::Waiting),
             "RepeatMode": self.repeat_mode,
             "ShuffleMode": self.shuffle_mode,
             "LastUpdate": now,
@@ -609,22 +609,19 @@ pub async fn syncplay_set_new_queue(
         group.state = if group.queue.is_empty() {
             GroupStateType::Idle
         } else {
-            GroupStateType::Playing
+            GroupStateType::Waiting
         };
         for p in group.participants.values_mut() {
-            p.is_ready = true;
+            p.is_ready = false;
         }
         group.last_updated_at = now;
         let devices = group.participant_device_ids();
         let qdata = group.play_queue_update_data("NewPlaylist", now);
         let state_val = group.state;
-        let item_id = group.current_playlist_item_id();
-        let pos = group.position_ticks;
-        let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
-        (group_id, devices, qdata, state_val, item_id, pos, lead)
+        (group_id, devices, qdata, state_val)
     };
 
-    let (group_id, devices, qdata, state_val, item_id, pos, lead) = update;
+    let (group_id, devices, qdata, state_val) = update;
     send_group_update(&state, &devices, group_id, "PlayQueue", qdata);
     send_group_update(
         &state,
@@ -633,18 +630,58 @@ pub async fn syncplay_set_new_queue(
         "StateUpdate",
         json!({ "State": state_val, "Reason": "NewPlaylist" }),
     );
-    if state_val == GroupStateType::Playing {
-        let when = now + Duration::milliseconds(lead);
-        send_playback_command(
-            &state,
-            &devices,
-            group_id,
-            item_id,
-            "Unpause",
-            Some(pos),
-            when,
-            now,
-        );
+
+    // Safety fallback: if a participant never sends /syncplay/ready within 4s,
+    // start playback anyway so the group never hangs indefinitely at 0:00.
+    if state_val == GroupStateType::Waiting {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            let now_bg = Utc::now();
+            let auto_start = {
+                let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(group) = mgr.groups.get_mut(&group_id) else {
+                    return;
+                };
+                if group.state != GroupStateType::Waiting || group.last_updated_at != now {
+                    return;
+                }
+                for p in group.participants.values_mut() {
+                    p.is_ready = true;
+                }
+                let pos = group.position_ticks;
+                let lead = SYNC_LEAD_TIME_MS + group.max_ping_ms();
+                let when = now_bg + Duration::milliseconds(lead);
+                group.position_updated_at = when;
+                group.state = GroupStateType::Playing;
+                group.last_updated_at = now_bg;
+                Some((
+                    group.participant_device_ids(),
+                    group.current_playlist_item_id(),
+                    pos,
+                    when,
+                ))
+            };
+            if let Some((devs, item_id, pos, when)) = auto_start {
+                send_group_update(
+                    &state_bg,
+                    &devs,
+                    group_id,
+                    "StateUpdate",
+                    json!({ "State": GroupStateType::Playing, "Reason": "Ready" }),
+                );
+                send_playback_command(
+                    &state_bg,
+                    &devs,
+                    group_id,
+                    item_id,
+                    "Unpause",
+                    Some(pos),
+                    when,
+                    now_bg,
+                );
+            }
+        });
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -906,7 +943,9 @@ pub async fn syncplay_pause(
         let Some(group) = mgr.groups.get_mut(&group_id) else {
             return Ok(StatusCode::NO_CONTENT);
         };
-        if group.state == GroupStateType::Paused {
+        if group.state == GroupStateType::Paused
+            && (now - group.last_updated_at).num_milliseconds() < 1000
+        {
             return Ok(StatusCode::NO_CONTENT);
         }
         let pos = group.current_position_ticks(now);
@@ -959,7 +998,9 @@ pub async fn syncplay_unpause(
         let Some(group) = mgr.groups.get_mut(&group_id) else {
             return Ok(StatusCode::NO_CONTENT);
         };
-        if group.state == GroupStateType::Playing {
+        if group.state == GroupStateType::Playing
+            && (now - group.last_updated_at).num_milliseconds() < 1000
+        {
             return Ok(StatusCode::NO_CONTENT);
         }
         let pos = group.current_position_ticks(now);
