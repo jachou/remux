@@ -246,6 +246,7 @@ pub const FAST_START_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(crate) static FAST_START_CACHE: LazyLock<moka::sync::Cache<String, FastStartEntry>> =
     LazyLock::new(|| {
         moka::sync::Cache::builder()
+            .eviction_policy(moka::policy::EvictionPolicy::lru())
             .max_capacity(FAST_START_MAX_BYTES)
             .weigher(|_k, v: &FastStartEntry| {
                 let bytes = v.head_bytes.len()
