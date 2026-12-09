@@ -3922,6 +3922,48 @@ impl Media {
         Ok((scored, total))
     }
 
+    /// Look up local media rows matching a list of TMDB IDs for the given
+    /// `kind` (`Movie` or `Series`), excluding `exclude_id` and applying the
+    /// user's access policy. Returns `(tmdb_id, media_id)` pairs.
+    pub async fn find_ids_by_tmdb_ids(
+        db: &SqlitePool,
+        kind: &MediaKind,
+        tmdb_ids: &[i64],
+        exclude_id: &Uuid,
+        user: &super::User,
+    ) -> Result<Vec<(i64, Uuid)>> {
+        if tmdb_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let policy = user_policy_filter(user)
+            .filter(|_| !kinds_are_container_only(std::slice::from_ref(kind)));
+
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT CAST(json_extract(external_ids, '$.tmdb') AS INTEGER) AS tmdb_id, id \
+             FROM media WHERE kind = ",
+        );
+        qb.push_bind(kind.to_string());
+        qb.push(" AND id != ");
+        qb.push_bind(exclude_id);
+        qb.push(" AND json_extract(external_ids, '$.tmdb') IN (");
+        let mut sep = qb.separated(", ");
+        for tmdb_id in tmdb_ids {
+            sep.push_bind(*tmdb_id);
+        }
+        qb.push(")");
+        if let Some(policy) = &policy {
+            push_policy_conditions(&mut qb, policy);
+        }
+
+        let rows: Vec<(i64, Uuid)> = qb
+            .build_query_as()
+            .fetch_all(db)
+            .await?;
+
+        Ok(rows)
+    }
+
     /// Return distinct Genre records linked (via media_relations) to media of the given kinds.
     /// If `related_kinds` is empty, all genres are returned.
     pub async fn get_genres(

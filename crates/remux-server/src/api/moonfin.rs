@@ -1,8 +1,13 @@
-use std::{convert::Infallible, sync::LazyLock, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    sync::LazyLock,
+    time::Duration,
+};
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     response::{
         IntoResponse,
         sse::{Event, KeepAlive, Sse},
@@ -15,14 +20,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 use tokio_stream::{StreamExt, wrappers::BroadcastStream};
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::{AppState, db::auth};
+use crate::{AppState, api, common, db, db::auth, sdks};
 
 static SETTINGS_EVENTS: LazyLock<broadcast::Sender<Uuid>> = LazyLock::new(|| {
     let (tx, _) = broadcast::channel(64);
     tx
 });
+
+/// Cached TMDB `/recommendations` ID lists keyed by `("movie" | "tv", tmdb_id)`.
+/// Keeps Home ("Since You Watched") and detail-page ("More Like This") loads
+/// fast without re-querying TMDB on every refresh.
+static TMDB_RECOMMENDATIONS_CACHE: LazyLock<moka::sync::Cache<(&'static str, i64), Vec<i64>>> =
+    LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .time_to_live(Duration::from_secs(12 * 60 * 60))
+            .max_capacity(2048)
+            .build()
+    });
 
 fn notify_settings_updated(user_id: Uuid) {
     let _ = SETTINGS_EVENTS.send(user_id);
@@ -203,7 +220,7 @@ pub async fn moonfin_ping(_session: auth::AuthSession) -> Result<impl IntoRespon
         incomplete_recordings_supported: false,
         recording_owners_supported: false,
         extended_complete_showings_supported: false,
-        recommendations_supported: false,
+        recommendations_supported: true,
         socket_relay: false,
         calendar_available: false,
         calendar_days_back: 14,
@@ -569,6 +586,261 @@ pub async fn save_moonfin_collection_order(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MoonfinSimilarQuery {
+    pub limit: Option<u32>,
+    #[serde(alias = "userId")]
+    #[allow(dead_code)]
+    pub user_id: Option<Uuid>,
+}
+
+/// Resolve a requested item ID to the primary `(media_id, kind, tmdb_id)` target
+/// for recommendations. Episodes and Seasons resolve to their parent Series.
+async fn resolve_recommendation_target(
+    db: &sqlx::SqlitePool,
+    item_id: Uuid,
+) -> Result<Option<(Uuid, db::MediaKind, Option<i64>)>> {
+    #[derive(sqlx::FromRow)]
+    struct TargetRow {
+        id: Uuid,
+        kind: String,
+        parent_id: Option<Uuid>,
+        grandparent_id: Option<Uuid>,
+        tmdb_id: Option<i64>,
+    }
+
+    let Some(row) = sqlx::query_as::<_, TargetRow>(
+        "SELECT id, kind, parent_id, grandparent_id, \
+                CAST(json_extract(external_ids, '$.tmdb') AS INTEGER) AS tmdb_id \
+         FROM media WHERE id = ?1 LIMIT 1",
+    )
+    .bind(item_id)
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let Ok(kind) = row.kind.parse::<db::MediaKind>() else {
+        return Ok(None);
+    };
+
+    match kind {
+        db::MediaKind::Movie | db::MediaKind::Series => Ok(Some((row.id, kind, row.tmdb_id))),
+        db::MediaKind::Season | db::MediaKind::Episode => {
+            let Some(series_id) = row.grandparent_id.or(row.parent_id) else {
+                return Ok(None);
+            };
+            let series_row = sqlx::query_as::<_, (Uuid, String, Option<i64>)>(
+                "SELECT id, kind, CAST(json_extract(external_ids, '$.tmdb') AS INTEGER) \
+                 FROM media WHERE id = ?1 LIMIT 1",
+            )
+            .bind(series_id)
+            .fetch_optional(db)
+            .await?;
+            match series_row {
+                Some((sid, skind, stmdb)) if skind == "series" => {
+                    Ok(Some((sid, db::MediaKind::Series, stmdb)))
+                }
+                _ => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Fetch ordered TMDB recommendation IDs (up to 2 pages = ~40 items),
+/// backed by `TMDB_RECOMMENDATIONS_CACHE` (12h TTL).
+async fn fetch_tmdb_recommendation_ids(
+    state: &AppState,
+    kind: db::MediaKind,
+    tmdb_id: i64,
+) -> Vec<i64> {
+    let media_type = match kind {
+        db::MediaKind::Movie => "movie",
+        db::MediaKind::Series => "tv",
+        _ => return Vec::new(),
+    };
+    let cache_key = (media_type, tmdb_id);
+    if let Some(cached) = TMDB_RECOMMENDATIONS_CACHE.get(&cache_key) {
+        return cached;
+    }
+
+    let Ok(config) = db::Settings::get_config(&state.ctx.db).await else {
+        return Vec::new();
+    };
+    let Some(client) = common::tmdb_client_from_config(&config, &state.ctx.config.tmdb_base_url)
+    else {
+        return Vec::new();
+    };
+
+    let make_endpoint = |page: u32| match kind {
+        db::MediaKind::Movie => sdks::tmdb::RecommendationsEndpoint::movie(tmdb_id, page),
+        db::MediaKind::Series => sdks::tmdb::RecommendationsEndpoint::tv(tmdb_id, page),
+        _ => sdks::tmdb::RecommendationsEndpoint::movie(tmdb_id, page),
+    };
+
+    let page1 = match client.execute(make_endpoint(1)).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            warn!(
+                tmdb_id,
+                ?kind,
+                error = %err,
+                "TMDB recommendations page 1 failed; falling back to genre similarity"
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut seen = HashSet::with_capacity(48);
+    let mut ids = Vec::with_capacity(40);
+    for item in page1.results {
+        if item.id != tmdb_id && seen.insert(item.id) {
+            ids.push(item.id);
+        }
+    }
+
+    if page1.total_pages >= 2 {
+        match client.execute(make_endpoint(2)).await {
+            Ok(page2) => {
+                for item in page2.results {
+                    if item.id != tmdb_id && seen.insert(item.id) {
+                        ids.push(item.id);
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(
+                    tmdb_id,
+                    ?kind,
+                    error = %err,
+                    "TMDB recommendations page 2 failed; using page 1 results"
+                );
+            }
+        }
+    }
+
+    TMDB_RECOMMENDATIONS_CACHE.insert(cache_key, ids.clone());
+    ids
+}
+
+/// Moonbase-compatible server-side recommendations endpoint.
+/// Uses cached TMDB `/recommendations` matched against playable items in Remux's
+/// library (preserving TMDB rank order), then backfills remaining slots with
+/// local genre similarity so the row stays populated even after watched filtering.
+#[get("/moonfin/items/{id}/similar")]
+pub async fn moonfin_items_similar(
+    State(state): State<AppState>,
+    session: auth::AuthSession,
+    Path(id): Path<Uuid>,
+    Query(q): Query<MoonfinSimilarQuery>,
+) -> Result<impl IntoResponse> {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100) as usize;
+
+    let Some((target_id, target_kind, tmdb_id)) =
+        resolve_recommendation_target(&state.ctx.db, id).await?
+    else {
+        return Ok(Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+            "StartIndex": 0,
+        })));
+    };
+
+    let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(limit);
+    let mut seen_ids: HashSet<Uuid> = HashSet::with_capacity(limit);
+    seen_ids.insert(target_id);
+
+    // 1. TMDB recommendations intersected with playable local library items.
+    if let Some(tid) = tmdb_id {
+        let tmdb_ids = fetch_tmdb_recommendation_ids(&state, target_kind.clone(), tid).await;
+        if !tmdb_ids.is_empty() {
+            let matched = db::Media::find_ids_by_tmdb_ids(
+                &state.ctx.db,
+                &target_kind,
+                &tmdb_ids,
+                &target_id,
+                &session.user,
+            )
+            .await?;
+
+            let tmdb_to_media: HashMap<i64, Uuid> = matched.into_iter().collect();
+            for rec_tmdb_id in tmdb_ids {
+                if ordered_ids.len() >= limit {
+                    break;
+                }
+                if let Some(&media_id) = tmdb_to_media.get(&rec_tmdb_id) {
+                    if seen_ids.insert(media_id) {
+                        ordered_ids.push(media_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Backfill remaining slots with genre similarity so Moonfin's client-side
+    //    watched/rating filters still have plenty of candidates.
+    if ordered_ids.len() < limit {
+        let fetch_count = (limit + ordered_ids.len()).min(100) as u32;
+        let (genre_scored, _) = db::Media::get_similar_by_genres(
+            &state.ctx.db,
+            &target_id,
+            &session.user,
+            fetch_count,
+            0,
+        )
+        .await?;
+        for (media_id, _) in genre_scored {
+            if ordered_ids.len() >= limit {
+                break;
+            }
+            if seen_ids.insert(media_id) {
+                ordered_ids.push(media_id);
+            }
+        }
+    }
+
+    if ordered_ids.is_empty() {
+        return Ok(Json(json!({
+            "Items": [],
+            "TotalRecordCount": 0,
+            "StartIndex": 0,
+        })));
+    }
+
+    let filter = db::MediaFilter {
+        id: Some(ordered_ids.clone()),
+        user_id: Some(session.user.id),
+        include_user_state: true,
+        include_relations: true,
+        include_people: Some(false),
+        include_tags: Some(false),
+        ..Default::default()
+    };
+    let result = db::Media::get_by_filter(&state.ctx.db, &filter).await?;
+
+    let rank_map: HashMap<Uuid, usize> = ordered_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &mid)| (mid, idx))
+        .collect();
+
+    let mut items: Vec<api::BaseItemDto> = result
+        .records
+        .into_iter()
+        .map(|m| api::db_media_to_item_for_list(m, false, None))
+        .collect();
+    items.sort_by_key(|item| rank_map.get(&item.id).copied().unwrap_or(usize::MAX));
+
+    let total = items.len();
+    Ok(Json(json!({
+        "Items": api::items::serialize_item_list(&items, None),
+        "TotalRecordCount": total,
+        "StartIndex": 0,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +866,7 @@ mod tests {
             .json();
         assert_eq!(ping["installed"], json!(true));
         assert_eq!(ping["settingsSyncEnabled"], json!(true));
+        assert_eq!(ping["recommendationsSupported"], json!(true));
         assert_eq!(ping["seerrEnabled"], json!(false));
 
         // No settings initially -> 404.
@@ -702,5 +975,62 @@ mod tests {
             .expect_failure()
             .await
             .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn moonfin_items_similar_uses_cached_tmdb_order_and_handles_missing() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+
+        // Missing item returns empty Items cleanly (200).
+        let missing_id = Uuid::new_v4();
+        let empty_resp: Value = server
+            .get(&format!("/moonfin/items/{missing_id}/similar?limit=10"))
+            .add_header("Authorization", &auth)
+            .await
+            .json();
+        assert_eq!(empty_resp["Items"], json!([]));
+        assert_eq!(empty_resp["TotalRecordCount"], json!(0));
+
+        // Insert 3 movies with TMDB IDs into the test DB.
+        let src_id = Uuid::new_v4();
+        let rec1_id = Uuid::new_v4();
+        let rec2_id = Uuid::new_v4();
+        let now = chrono::Utc::now().naive_utc();
+        for (id, title, tmdb_id) in [
+            (src_id, "Source Movie", 900_001_i64),
+            (rec1_id, "Second Ranked Rec", 900_002_i64),
+            (rec2_id, "First Ranked Rec", 900_003_i64),
+        ] {
+            let mut m = db::Media {
+                id,
+                title: title.to_string(),
+                kind: db::MediaKind::Movie,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(tmdb_id),
+                    ..Default::default()
+                },
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            m.save(&guard.0.db).await.unwrap();
+        }
+
+        // Prime TMDB recommendations cache with rec2 ranked BEFORE rec1, plus a missing TMDB ID.
+        TMDB_RECOMMENDATIONS_CACHE.insert(("movie", 900_001), vec![999_999, 900_003, 900_002]);
+
+        let resp: Value = server
+            .get(&format!("/moonfin/items/{src_id}/similar?limit=10"))
+            .add_header("Authorization", &auth)
+            .await
+            .json();
+        let items = resp["Items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["Name"], json!("First Ranked Rec"));
+        assert_eq!(items[1]["Name"], json!("Second Ranked Rec"));
+        assert_eq!(resp["TotalRecordCount"], json!(2));
+
+        TMDB_RECOMMENDATIONS_CACHE.invalidate(&("movie", 900_001));
     }
 }

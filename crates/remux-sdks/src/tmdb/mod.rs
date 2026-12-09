@@ -268,6 +268,50 @@ pub struct PaginatedResponse<T> {
     pub total_results: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecommendationItem {
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecommendationsEndpoint {
+    #[serde(skip)]
+    pub media_type: &'static str,
+    #[serde(skip)]
+    pub id: i64,
+    pub page: u32,
+}
+
+impl RecommendationsEndpoint {
+    pub fn movie(id: i64, page: u32) -> Self {
+        Self {
+            media_type: "movie",
+            id,
+            page,
+        }
+    }
+
+    pub fn tv(id: i64, page: u32) -> Self {
+        Self {
+            media_type: "tv",
+            id,
+            page,
+        }
+    }
+}
+
+impl Endpoint for RecommendationsEndpoint {
+    type Output = PaginatedResponse<RecommendationItem>;
+
+    fn path(&self) -> String {
+        format!("{}/{}/recommendations", self.media_type, self.id)
+    }
+
+    fn query_params(&self) -> impl serde::Serialize + '_ {
+        self
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DiscoverQuery {
     // Common parameters
