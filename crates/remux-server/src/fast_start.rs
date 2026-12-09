@@ -1501,7 +1501,7 @@ pub(crate) fn is_browser_video_request(headers: &HeaderMap) -> bool {
     headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ua| ua.starts_with("Mozilla/"))
+        .is_some_and(|ua| ua.starts_with("Mozilla/") && !ua.contains("Moonfin/"))
 }
 
 /// Serves chunks in real-time from an actively downloading in-flight pre-warm buffer.
