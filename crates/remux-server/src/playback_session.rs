@@ -561,7 +561,8 @@ impl PlaybackSessionManager {
             }
         }
 
-        // Persist position to DB (no watched-threshold check on progress).
+        // Persist the position. Like Jellyfin, a progress report past the
+        // played threshold marks the item played.
         let position_ticks = data
             .position_ticks
             .unwrap_or(ps.position_ticks);
@@ -618,12 +619,42 @@ impl PlaybackSessionManager {
                 position_ticks,
                 audio_idx,
                 subtitle_idx,
-                None, // Progress heartbeats must not trigger watched threshold check mid-stream
+                Self::played_length_seconds(db, &media, release).await,
             )
             .await?;
         }
 
         Ok(milestones)
+    }
+
+    /// The length a position is judged against: the probed length of the
+    /// release that played, when Remux has probed it, else the item's
+    /// metadata runtime. A release can be a different cut than the one the
+    /// metadata describes.
+    pub async fn played_length_seconds(
+        db: &sqlx::SqlitePool,
+        media: &db::Media,
+        release: Option<uuid::Uuid>,
+    ) -> Option<i64> {
+        let probed = |m: &db::Media| {
+            m.probe_data
+                .as_ref()
+                .filter(|p| !p.is_filename_guess())
+                .and_then(|p| p.run_time_ticks)
+                .map(|ticks| ticks / 10_000_000)
+                .filter(|secs| *secs > 0)
+        };
+        let release_length = match release.filter(|id| *id != media.id) {
+            Some(id) => db::Media::get_by_id(db, &id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| probed(&r)),
+            None => None,
+        };
+        release_length
+            .or_else(|| probed(media))
+            .or(media.runtime)
     }
 
     /// Handle a `POST /sessions/playing/stopped` report.
@@ -639,6 +670,7 @@ impl PlaybackSessionManager {
         user: &db::User,
         psid: &str,
         data: &PlaybackInfo,
+        release: Option<uuid::Uuid>,
     ) -> anyhow::Result<bool> {
         let ps = self
             .stop(psid)
@@ -657,7 +689,8 @@ impl PlaybackSessionManager {
                     .map(|s| s.position_ticks)
             });
 
-        let played = Self::persist_stop(db, user, item_id, final_ticks).await?;
+        let played =
+            Self::persist_stop(db, user, item_id, final_ticks, release).await?;
 
         let position_source = if data
             .position_ticks
@@ -697,6 +730,7 @@ impl PlaybackSessionManager {
         user: &db::User,
         item_id: Option<uuid::Uuid>,
         final_ticks: Option<i64>,
+        release: Option<uuid::Uuid>,
     ) -> anyhow::Result<bool> {
         let Some(item_id) = item_id else {
             return Ok(false);
@@ -707,7 +741,6 @@ impl PlaybackSessionManager {
         let Ok(Some(media)) = db::Media::get_by_id(db, &item_id).await else {
             return Ok(false);
         };
-        let effective_runtime = media.effective_runtime(db).await;
         db::UserMediaState::update_playback(
             db,
             user,
@@ -715,7 +748,7 @@ impl PlaybackSessionManager {
             final_ticks,
             None, // don't overwrite stream selections on stop
             None,
-            effective_runtime, // Some(runtime) triggers watched-threshold check
+            Self::played_length_seconds(db, &media, release).await,
         )
         .await
     }
