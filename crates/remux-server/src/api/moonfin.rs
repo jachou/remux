@@ -41,6 +41,10 @@ static TMDB_RECOMMENDATIONS_CACHE: LazyLock<moka::sync::Cache<(&'static str, i64
             .build()
     });
 
+pub fn tmdb_recommendations_cache_entry_count() -> u64 {
+    TMDB_RECOMMENDATIONS_CACHE.entry_count()
+}
+
 fn notify_settings_updated(user_id: Uuid) {
     let _ = SETTINGS_EVENTS.send(user_id);
 }
@@ -663,8 +667,10 @@ async fn fetch_tmdb_recommendation_ids(
     };
     let cache_key = (media_type, tmdb_id);
     if let Some(cached) = TMDB_RECOMMENDATIONS_CACHE.get(&cache_key) {
+        crate::telemetry::record_tmdb_recs_cache_hit();
         return cached;
     }
+    crate::telemetry::record_tmdb_recs_cache_miss();
 
     let Ok(config) = db::Settings::get_config(&state.ctx.db).await else {
         return Vec::new();

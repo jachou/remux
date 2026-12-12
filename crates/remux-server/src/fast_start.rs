@@ -1285,6 +1285,7 @@ pub async fn prewarm_fast_start(
 
     METRICS.prewarms_succeeded.fetch_add(1, Ordering::Relaxed);
     let elapsed = start_time.elapsed();
+    crate::telemetry::record_fast_start_prewarm(elapsed.as_millis() as u64);
 
     info!(
         %original_url,
@@ -1527,6 +1528,7 @@ async fn serve_from_in_flight(
                 .min(in_flight.total_size - 1);
             let content_len = end_offset.saturating_sub(req_start) + 1;
 
+            crate::telemetry::record_fast_start_head_hit(content_len as usize);
             info!(
                 %item_id,
                 req_start,
@@ -1655,7 +1657,9 @@ async fn serve_from_in_flight(
 
                             METRICS.hits_tail.fetch_add(1, Ordering::Relaxed);
                             METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
+                            crate::telemetry::record_fast_start_tail_hit(slice_len);
 
+                            crate::telemetry::record_fast_start_tail_hit(slice_len);
                             info!(
                                 %item_id,
                                 req_start,
@@ -2178,6 +2182,7 @@ pub async fn handle_playback_request(
 
             METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
 
+            crate::telemetry::record_fast_start_head_hit(slice_len);
             info!(
                 %item_id,
                 req_start,
@@ -2227,6 +2232,7 @@ pub async fn handle_playback_request(
 
                             METRICS.hits_tail.fetch_add(1, Ordering::Relaxed);
                             METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
+                            crate::telemetry::record_fast_start_tail_hit(slice_len);
 
                             info!(
                                 %item_id,
@@ -2298,6 +2304,7 @@ pub async fn handle_playback_request(
 
                     METRICS.hits_resume.fetch_add(1, Ordering::Relaxed);
                     METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
+                    crate::telemetry::record_fast_start_resume_hit(slice_len);
 
                     info!(
                         %item_id,
@@ -2352,6 +2359,7 @@ pub async fn handle_playback_request(
         // - Otherwise (LAN or token-auth CDNs like TorBox): DIRECTLY to Debrid CDN edge (skips resolver hop)
         Some(rng) => {
             METRICS.redirects_issued.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::record_fast_start_direct_handoff();
             let token_expired = entry.created_at.elapsed() >= Duration::from_secs(3600);
             let must_use_resolver =
                 token_expired || (is_remote && is_ip_locked_cdn_url(&entry.direct_cdn_url));

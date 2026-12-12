@@ -3897,7 +3897,9 @@ impl AddonService {
                 .filter(|s| seen.insert(*s))
                 .collect()
         };
-        info!(streams = deduped.len(), ?sources, elapsed = ?instant.elapsed(), "streams synced");
+        let sync_elapsed = instant.elapsed();
+        crate::telemetry::record_stream_sync(sync_elapsed.as_millis() as u64, deduped.len());
+        info!(streams = deduped.len(), ?sources, elapsed = ?sync_elapsed, "streams synced");
         let had_existing_streams = !existing.is_empty();
         if deduped.is_empty() {
             let now = chrono::Utc::now().naive_utc();

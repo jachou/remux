@@ -56,6 +56,7 @@ mod common;
 pub mod jellyfin_client;
 pub use common::stable_media_uuid;
 pub mod db;
+pub mod telemetry;
 #[cfg(feature = "desktop")]
 pub mod embedded_static;
 pub mod fast_start;
@@ -458,14 +459,14 @@ pub async fn init_app(
         .layer(on_error(log_api_error))
         .layer(
             tower_http::trace::TraceLayer::new_for_http()
-                .make_span_with(|_request: &axum::http::Request<axum::body::Body>| {
-                    // let uri = _request.uri();
-                    // let path = uri.path();
-                    // let uri_str = match uri.query() {
-                    //     Some(q) => format!("{path}?{q}"),
-                    //     None => path.to_string(),
-                    // };
-                    tracing::info_span!("request", user = tracing::field::Empty)
+                .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
+                    let route = crate::telemetry::normalize_route(request.uri().path());
+                    tracing::info_span!(
+                        "request",
+                        user = tracing::field::Empty,
+                        method = %request.method(),
+                        route = %route
+                    )
                 })
                 .on_request(|request: &axum::http::Request<axum::body::Body>, _span: &tracing::Span| {
                     let path = request.uri().path();
@@ -489,6 +490,30 @@ pub async fn init_app(
                 })
                 .on_failure(()),
         )
+        .layer(middleware::from_fn(
+            |request: Request, next: Next| async move {
+                let method = request.method().as_str().to_string();
+                let path = request.uri().path().to_string();
+                let start = std::time::Instant::now();
+                let response = next.run(request).await;
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let status = response.status().as_u16();
+                if path != "/health" && path != "/health/" {
+                    crate::telemetry::record_http_request(&method, &path, status, latency_ms);
+                    if latency_ms >= 1000 && !crate::telemetry::is_long_lived_route(&path) {
+                        warn!(
+                            target: "remux_server::request",
+                            method = %method,
+                            route = %crate::telemetry::normalize_route(&path),
+                            status,
+                            latency_ms,
+                            "slow request"
+                        );
+                    }
+                }
+                response
+            },
+        ))
         .layer(cors)
         .layer({
             use tower_http::compression::{

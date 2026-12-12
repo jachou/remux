@@ -1231,6 +1231,7 @@ async fn items_playbackinfo_inner(
     };
 
     let total_ms = pbi_start.elapsed().as_millis() as u64;
+    crate::telemetry::record_playbackinfo(total_ms, discovery_ms, probe_ms, was_cached);
     info!(
         item_id = %id,
         play_session_id = %play_session_id,
