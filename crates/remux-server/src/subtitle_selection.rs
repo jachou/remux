@@ -239,10 +239,6 @@ fn ranked_external_subtitles<'a>(
                                 .unwrap_or(false),
                         )
                 })
-                .then_with(|| {
-                    a.id.cmp(&b.id)
-                })
-                .then_with(|| subtitle_hint(a).cmp(subtitle_hint(b)))
         },
     );
 
@@ -416,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn no_release_match_keeps_one_fallback_in_stable_order() {
+    fn no_release_match_keeps_one_fallback_in_provider_order() {
         let subs = [
             sub("b", "Movie.2026.WEBRip.srt", "eng"),
             sub("a", "Movie.2026.WEBRip.srt", "eng"),
@@ -431,7 +427,7 @@ mod tests {
                     .id
                     .as_str())
                 .collect::<Vec<_>>(),
-            vec!["a"]
+            vec!["b"]
         );
     }
 
