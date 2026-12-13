@@ -192,11 +192,88 @@ pub async fn serve(config: Config, paths: FilesystemPaths) -> Result<()> {
         .web_path
         .clone();
     let addr = std::net::SocketAddr::new(config.host, config.port);
-    let (router, _) = init_app(config, Some(paths), admin, move |pool| {
+    let (router, ctx) = init_app(config, Some(paths), admin, move |pool| {
         WebClientService::from_filesystem(&web_path, pool)
     })
     .await?;
+    spawn_startup_warmup(ctx);
     bind_and_serve(router, addr).await
+}
+
+/// Non-blocking startup warm-up: faults hot SQLite index pages into the page cache
+/// and queues Fast-Start RAM pre-warm for the top 3 already-probed Continue Watching
+/// items so the very first Home load and resume after a container restart are instant.
+fn spawn_startup_warmup(ctx: AppContext) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let t0 = std::time::Instant::now();
+
+        // 1. Warm hot SQLite indexes (promoted views, latest per kind, user_media_state).
+        let _ = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM media WHERE kind IN ('collection', 'folder') AND promoted = 1",
+        )
+        .fetch_all(&ctx.db)
+        .await;
+
+        for kind in ["movie", "series", "episode"] {
+            let _ = sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM media WHERE kind = ?1 ORDER BY datetime(created_at) DESC LIMIT 80",
+            )
+            .bind(kind)
+            .fetch_all(&ctx.db)
+            .await;
+        }
+
+        let _ = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT user_id, media_id FROM user_media_state \
+             WHERE playback_position > 0 OR played_at IS NOT NULL \
+             ORDER BY last_played_at DESC LIMIT 200",
+        )
+        .fetch_all(&ctx.db)
+        .await;
+
+        info!(
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            "startup SQLite warm-up complete"
+        );
+
+        // 2. Pre-warm top 3 already-probed Continue Watching items into Fast-Start RAM
+        //    (strictly items with cached streams in DB — zero AIOStreams scraping on boot).
+        let resumable: Vec<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT s.media_id, s.user_id \
+             FROM user_media_state s \
+             JOIN media m ON m.id = s.media_id \
+             WHERE s.playback_position > 0 \
+               AND s.played_at IS NULL \
+               AND m.kind IN ('movie', 'episode') \
+               AND m.streams_refreshed_at IS NOT NULL \
+             ORDER BY s.last_played_at DESC \
+             LIMIT 3",
+        )
+        .fetch_all(&ctx.db)
+        .await
+        .unwrap_or_default();
+
+        let queued = resumable.len();
+        for (media_id, user_id) in resumable {
+            crate::services::stream_service::spawn_preemptive_probe_with_opts(
+                &ctx,
+                media_id,
+                Some(user_id),
+                crate::services::stream_service::PreemptiveProbeOpts {
+                    foreground: false,
+                    allow_ram_prewarm: true,
+                    ..Default::default()
+                },
+            );
+        }
+        if queued > 0 {
+            info!(
+                queued,
+                "startup Fast-Start Continue Watching warm-up queued"
+            );
+        }
+    });
 }
 
 pub async fn bind_and_serve(router: Router, addr: std::net::SocketAddr) -> Result<()> {
