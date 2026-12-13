@@ -240,13 +240,15 @@ pub const FAST_START_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Fast-start buffer cache, keyed by upstream stream URL.
 ///
-/// Bounded strictly to 2 GB aggregate RAM via LRU weigher policy.
-/// Immutable video buffers remain in RAM until evicted by the 2 GB LRU cap or explicitly invalidated
-/// by a failed liveness check; `direct_cdn_url` and `created_at` are refreshed in-place on 8-byte liveness checks.
+/// Bounded strictly to 2 GB aggregate RAM via LRU weigher policy with a 24-hour idle TTL.
+/// Immutable video buffers remain in RAM while actively used (up to 24h idle) until evicted
+/// by the 2 GB LRU cap or explicitly invalidated by a failed liveness check; `direct_cdn_url`
+/// and `created_at` are refreshed in-place on 8-byte liveness checks.
 pub(crate) static FAST_START_CACHE: LazyLock<moka::sync::Cache<String, FastStartEntry>> =
     LazyLock::new(|| {
         moka::sync::Cache::builder()
             .eviction_policy(moka::policy::EvictionPolicy::lru())
+            .time_to_idle(Duration::from_secs(24 * 60 * 60))
             .max_capacity(FAST_START_MAX_BYTES)
             .weigher(|_k, v: &FastStartEntry| {
                 let bytes = v.head_bytes.len()

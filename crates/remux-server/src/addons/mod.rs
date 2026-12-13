@@ -3720,7 +3720,10 @@ impl AddonService {
         }
 
         // Fast path 2: If existing streams are already in DB and candidate #1 is confirmed alive
-        // (or warm in Fast-Start RAM cache), skip the slow synchronous upstream scrape.
+        // within the 1-hour liveness window, skip the slow synchronous upstream scrape.
+        // Never bypass for recent releases (<= 30m TTL) so new titles can upgrade to 4K/DV releases.
+        let is_recent_release = ttl_secs <= 30 * 60;
+        if !is_recent_release {
         if let Some(primary) = existing.first() {
             let candidate_alive = if let Some(si) = &primary.stream_info {
                 match &si.descriptor {
@@ -3731,6 +3734,8 @@ impl AddonService {
                                 .get(url)
                                 .is_some_and(|e| {
                                     e.total_size >= 2 * 1024 * 1024
+                                        && e.created_at.elapsed()
+                                            < crate::stream::StreamDescriptor::LIVENESS_CACHE_TTL
                                         && !crate::stream::is_error_video_url(
                                             &e.direct_cdn_url,
                                         )
@@ -3770,6 +3775,7 @@ impl AddonService {
                 );
                 return Ok(());
             }
+        }
         }
 
         // Fast path 2 was not taken — reset cached sources so caller or concurrent
