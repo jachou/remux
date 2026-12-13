@@ -1090,6 +1090,61 @@ pub async fn items_flat(
         q.sort_by = Some(vec![api::ItemSortBy::DateCreated]);
         q.sort_order = Some(vec![api::SortOrder::Descending]);
     }
+
+    // Fast path for multi-kind `/items/latest` sorted by `DateCreated DESC` without
+    // a parent container: SQLite cannot merge multiple `kind IN (...)` ranges along
+    // `idx_media_kind_created_at_sort (kind, datetime(created_at))`, so it falls
+    // back to scanning and temp-sorting all 600k+ rows (~1.4–7.6s). Querying each
+    // kind individually hits the index in <1ms and merges the top `limit` in memory.
+    let can_split_by_kind = q.parent_id.is_none()
+        && q.ids.is_none()
+        && q.search_term.is_none()
+        && q.start_index.unwrap_or(0) == 0
+        && q.sort_by.as_deref() == Some(&[api::ItemSortBy::DateCreated])
+        && matches!(
+            q.sort_order.as_deref(),
+            None | Some(&[api::SortOrder::Descending])
+        )
+        && q.include_item_types
+            .as_ref()
+            .is_some_and(|types| types.len() >= 2 && types.len() <= 4);
+
+    if can_split_by_kind {
+        let types = q.include_item_types.clone().unwrap_or_default();
+        let limit = q.limit.unwrap_or(20) as usize;
+        let fields = q.fields.clone();
+        let mut merged: Vec<api::BaseItemDto> = Vec::with_capacity(limit.saturating_mul(types.len()));
+        let mut seen_ids = std::collections::HashSet::with_capacity(limit.saturating_mul(types.len()));
+
+        for item_type in types {
+            let mut sub_q = q.clone();
+            sub_q.include_item_types = Some(vec![item_type]);
+            let sub = get_items(state.clone(), session.clone(), sub_q, false)
+                .await?
+                .with_permissions()
+                .with_client_patches()
+                .build();
+            for item in sub.items {
+                if seen_ids.insert(item.id) {
+                    merged.push(item);
+                }
+            }
+        }
+
+        // Match `ORDER BY datetime(created_at) DESC` (first 19 chars of RFC3339 UTC),
+        // breaking same-second ties by full millisecond timestamp descending.
+        merged.sort_by(|a, b| {
+            let a_sec = a.date_created.as_deref().map(|s| &s[..s.len().min(19)]);
+            let b_sec = b.date_created.as_deref().map(|s| &s[..s.len().min(19)]);
+            b_sec
+                .cmp(&a_sec)
+                .then_with(|| b.date_created.cmp(&a.date_created))
+        });
+        merged.truncate(limit);
+
+        return Ok(Json(serialize_item_list(&merged, fields.as_deref())));
+    }
+
     let items = get_items(state.clone(), session.clone(), q, false)
         .await?
         .with_permissions()

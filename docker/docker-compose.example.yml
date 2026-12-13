@@ -1,0 +1,19 @@
+services:
+  remux:
+    image: remux:local
+    container_name: remux
+    restart: unless-stopped
+    ports:
+      - "8096:3000"
+    environment:
+      - RUST_LOG=info,remux_server::request=debug,reqwest_retry=error
+      - DISABLE_DHT=true
+    volumes:
+      - ./data:/data
+      # Optional local media mounts (read-only):
+      # - /path/to/media:/media/local:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
