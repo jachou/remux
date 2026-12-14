@@ -237,25 +237,29 @@ fn spawn_startup_warmup(ctx: AppContext) {
             "startup SQLite warm-up complete"
         );
 
-        // 2. Pre-warm top 3 already-probed Continue Watching items into Fast-Start RAM
-        //    (strictly items with cached streams in DB — zero AIOStreams scraping on boot).
-        let resumable: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        // 2. Pre-warm top 3 distinct already-cached Continue Watching items into Fast-Start RAM
+        //    (strictly using streams already persisted in SQLite — zero AIOStreams scraping on boot).
+        let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT s.media_id, s.user_id \
              FROM user_media_state s \
              JOIN media m ON m.id = s.media_id \
              WHERE s.playback_position > 0 \
                AND s.played_at IS NULL \
                AND m.kind IN ('movie', 'episode') \
-               AND m.streams_refreshed_at IS NOT NULL \
+               AND EXISTS (SELECT 1 FROM media ch WHERE ch.parent_id = m.id AND ch.kind = 'stream') \
              ORDER BY s.last_played_at DESC \
-             LIMIT 3",
+             LIMIT 12",
         )
         .fetch_all(&ctx.db)
         .await
         .unwrap_or_default();
 
-        let queued = resumable.len();
-        for (media_id, user_id) in resumable {
+        let mut seen_media = std::collections::HashSet::with_capacity(3);
+        let mut queued = 0usize;
+        for (media_id, user_id) in candidates {
+            if !seen_media.insert(media_id) {
+                continue;
+            }
             crate::services::stream_service::spawn_preemptive_probe_with_opts(
                 &ctx,
                 media_id,
@@ -263,9 +267,14 @@ fn spawn_startup_warmup(ctx: AppContext) {
                 crate::services::stream_service::PreemptiveProbeOpts {
                     foreground: false,
                     allow_ram_prewarm: true,
+                    skip_addon_refresh: true,
                     ..Default::default()
                 },
             );
+            queued += 1;
+            if queued >= 3 {
+                break;
+            }
         }
         if queued > 0 {
             info!(
@@ -360,6 +369,7 @@ pub async fn init_app(
     make_web_client: impl FnOnce(sqlx::SqlitePool) -> WebClientService,
 ) -> Result<(Router, AppContext)> {
     raise_open_file_limit();
+    crate::telemetry::init();
     info!("starting remux {}", env!("CARGO_PKG_VERSION"));
     info!("config: {}", serde_json::to_string_pretty(&config).unwrap());
 

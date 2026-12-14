@@ -1100,6 +1100,7 @@ pub async fn items_flat(
         && q.ids.is_none()
         && q.search_term.is_none()
         && q.start_index.unwrap_or(0) == 0
+        && (1..=500).contains(&q.limit.unwrap_or(20))
         && q.sort_by.as_deref() == Some(&[api::ItemSortBy::DateCreated])
         && matches!(
             q.sort_order.as_deref(),
@@ -1119,6 +1120,7 @@ pub async fn items_flat(
         for item_type in types {
             let mut sub_q = q.clone();
             sub_q.include_item_types = Some(vec![item_type]);
+            sub_q.limit = Some(limit as u32);
             let sub = get_items(state.clone(), session.clone(), sub_q, false)
                 .await?
                 .with_permissions()

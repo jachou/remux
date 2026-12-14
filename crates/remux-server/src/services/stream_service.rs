@@ -90,6 +90,10 @@ pub(crate) fn has_matching_embedded_subtitles_for_profile(
             if stream.type_ != Some(MediaStreamType::Subtitle)
                 || stream.is_external
                 || stream.is_forced
+                || crate::subtitle_selection::has_subtitle_marker(
+                    stream.title.as_deref(),
+                    crate::subtitle_selection::SubtitleMarker::Forced,
+                )
                 || is_bitmap_subtitle_codec(stream.codec.as_deref())
             {
                 return false;
@@ -360,6 +364,16 @@ impl StreamService {
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<()> {
+        self.load_with_opts(media, ranking, prefs, false).await
+    }
+
+    pub async fn load_with_opts(
+        &mut self,
+        media: db::Media,
+        ranking: Option<SourceRankingContext<'_>>,
+        prefs: DefaultStreamPrefs<'_>,
+        skip_addon_refresh: bool,
+    ) -> anyhow::Result<()> {
         self.sort_groups = db::Settings::get_config_or_default(
             &self
                 .ctx
@@ -369,19 +383,21 @@ impl StreamService {
         .stream_groups_auto_sort
         .unwrap_or(false);
         if media.kind == db::MediaKind::StreamGroup {
-            if let Ok(Some(mut parent)) = db::Media::get_by_id(
-                &self
-                    .ctx
-                    .db,
-                &self.item_id,
-            )
-            .await
-            {
-                self.ctx
-                    .addons
-                    .refresh_streams(&mut parent, &self.ctx, self.user_id)
-                    .await
-                    .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
+            if !skip_addon_refresh {
+                if let Ok(Some(mut parent)) = db::Media::get_by_id(
+                    &self
+                        .ctx
+                        .db,
+                    &self.item_id,
+                )
+                .await
+                {
+                    self.ctx
+                        .addons
+                        .refresh_streams(&mut parent, &self.ctx, self.user_id)
+                        .await
+                        .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
+                }
             }
             self.resolve_stream_group(media, ranking, prefs)
                 .await?;
@@ -397,11 +413,13 @@ impl StreamService {
         )
         .await;
 
-        self.ctx
-            .addons
-            .refresh_streams(&mut root, &self.ctx, self.user_id)
-            .await
-            .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
+        if !skip_addon_refresh {
+            self.ctx
+                .addons
+                .refresh_streams(&mut root, &self.ctx, self.user_id)
+                .await
+                .inspect_err(|e| tracing::error!("refresh_streams failed: {e:#}"));
+        }
 
         let root_kind = root
             .kind
@@ -2097,6 +2115,9 @@ pub struct PreemptiveProbeOpts {
     /// `true` for LAN clients; `false` for remote WAN / browser clients (which bypass local RAM
     /// and 307-redirect straight to CDN, so they only need stream discovery + 8-byte CDN liveness).
     pub allow_ram_prewarm: bool,
+    /// Warm only from streams already persisted in SQLite without calling upstream stream addons.
+    /// Used by startup boot warm-up so `remux` never races `aiostreams` on host reboot.
+    pub skip_addon_refresh: bool,
 }
 
 impl Default for PreemptiveProbeOpts {
@@ -2105,6 +2126,7 @@ impl Default for PreemptiveProbeOpts {
             force_refresh_liveness: false,
             foreground: false,
             allow_ram_prewarm: true,
+            skip_addon_refresh: false,
         }
     }
 }
@@ -2272,7 +2294,10 @@ pub fn spawn_preemptive_probe_with_opts(
             remembered_languages: &default_languages,
         };
 
-        if let Err(e) = service.load(media.clone(), None, ranking_prefs).await {
+        if let Err(e) = service
+            .load_with_opts(media.clone(), None, ranking_prefs, opts.skip_addon_refresh)
+            .await
+        {
             tracing::warn!(%item_id, error = %e, "preemptive probe service.load failed");
             return;
         }
@@ -2613,6 +2638,7 @@ pub fn spawn_next_episode_probe_with_prewarm(
                     force_refresh_liveness: force_refresh,
                     foreground: false,
                     allow_ram_prewarm,
+                    ..Default::default()
                 },
             );
         }
@@ -3867,6 +3893,15 @@ mod tests {
                 type_: Some(MediaStreamType::Subtitle),
                 is_external: false,
                 is_forced: true,
+                language: Some("eng".into()),
+                codec: Some("subrip".into()),
+                ..Default::default()
+            },
+            remux_sdks::remux::MediaStream {
+                type_: Some(MediaStreamType::Subtitle),
+                is_external: false,
+                is_forced: false,
+                title: Some("English [Forced]".into()),
                 language: Some("eng".into()),
                 codec: Some("subrip".into()),
                 ..Default::default()

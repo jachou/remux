@@ -214,7 +214,12 @@ pub fn is_long_lived_route(path: &str) -> bool {
         || lower.contains("/hls/")
 }
 
+pub fn init() {
+    let _ = *STARTED_AT;
+}
+
 pub fn record_http_request(method: &str, path: &str, status: u16, latency_ms: u64) {
+    let _ = *STARTED_AT;
     let route = normalize_route(path);
     let key = format!("{method} {route}");
     let is_error = status >= 500;
@@ -340,6 +345,7 @@ pub async fn admin_telemetry(_session: auth::AdminSession) -> Result<impl IntoRe
     let resume_hits = FAST_START_RESUME_HITS.load(Ordering::Relaxed);
     let direct_handoffs = FAST_START_DIRECT_HANDOFFS.load(Ordering::Relaxed);
     let bytes_served = FAST_START_BYTES_SERVED.load(Ordering::Relaxed);
+    crate::fast_start::FAST_START_CACHE.run_pending_tasks();
     let cache_entries = crate::fast_start::FAST_START_CACHE.entry_count();
     let cache_bytes = crate::fast_start::FAST_START_CACHE.weighted_size();
     let prewarm_stats = FAST_START_PREWARMS

@@ -3239,7 +3239,8 @@ impl AddonService {
         background: bool,
         user_id: Option<Uuid>,
     ) -> Vec<SubtitleInfo> {
-        const SUBTITLES_TTL: Duration = Duration::from_secs(5 * 60);
+        const SUBTITLES_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+        const SUBTITLES_EMPTY_TTL: Duration = Duration::from_secs(15 * 60);
         const SUBTITLE_ADDON_TIMEOUT: Duration = Duration::from_secs(5);
         static SUBTITLE_LOCKS: KeyedLock<String> = KeyedLock::new();
 
@@ -3312,6 +3313,7 @@ impl AddonService {
         )
         .await;
         let mut subs = vec![];
+        let mut had_addon_error = false;
         for (r, result) in fetched {
             match result {
                 Ok(Ok(s)) => {
@@ -3319,9 +3321,11 @@ impl AddonService {
                     subs.extend(s);
                 }
                 Ok(Err(e)) => {
+                    had_addon_error = true;
                     warn!(addon = %r.row.name, error = %e, "subtitle addon failed")
                 }
                 Err(_) => {
+                    had_addon_error = true;
                     warn!(addon = %r.row.name, timeout = ?SUBTITLE_ADDON_TIMEOUT, "subtitle addon timed out")
                 }
             }
@@ -3354,9 +3358,14 @@ impl AddonService {
                 break;
             }
         }
-        if !skipped_unreachable {
+        if !skipped_unreachable && !(had_addon_error && subs.is_empty()) {
+            let ttl = if subs.is_empty() {
+                SUBTITLES_EMPTY_TTL
+            } else {
+                SUBTITLES_TTL
+            };
             ctx.store
-                .save(cache_key, subs.clone(), SUBTITLES_TTL);
+                .save(cache_key, subs.clone(), ttl);
         }
         subs
     }
@@ -3721,10 +3730,32 @@ impl AddonService {
 
         // Fast path 2: If existing streams are already in DB and candidate #1 is confirmed alive
         // within the 1-hour liveness window, skip the slow synchronous upstream scrape.
-        // Never bypass for recent releases (<= 30m TTL) so new titles can upgrade to 4K/DV releases.
+        // For recent releases (<= 30m TTL), only bypass when candidate #1 is already 4K (`2160p`)
+        // so early 720p/1080p releases still re-scrape every 30m to upgrade to 4K/DV.
         let is_recent_release = ttl_secs <= 30 * 60;
-        if !is_recent_release {
         if let Some(primary) = existing.first() {
+            let primary_is_4k = primary
+                .probe_data
+                .as_ref()
+                .and_then(|pd| {
+                    let has_dims = pd
+                        .media_streams
+                        .iter()
+                        .any(|s| s.width.unwrap_or(0) > 0 || s.height.unwrap_or(0) > 0);
+                    has_dims.then(|| {
+                        pd.media_streams.iter().any(|s| {
+                            s.width.unwrap_or(0) >= 3200 || s.height.unwrap_or(0) >= 2000
+                        })
+                    })
+                })
+                .or_else(|| {
+                    primary
+                        .stream_info
+                        .as_ref()
+                        .and_then(crate::fast_start::stream_info_is_4k_hint)
+                })
+                .unwrap_or(false);
+            if !is_recent_release || primary_is_4k {
             let candidate_alive = if let Some(si) = &primary.stream_info {
                 match &si.descriptor {
                     crate::stream::StreamDescriptor::Http { url, .. } => {

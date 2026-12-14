@@ -42,6 +42,7 @@ static TMDB_RECOMMENDATIONS_CACHE: LazyLock<moka::sync::Cache<(&'static str, i64
     });
 
 pub fn tmdb_recommendations_cache_entry_count() -> u64 {
+    TMDB_RECOMMENDATIONS_CACHE.run_pending_tasks();
     TMDB_RECOMMENDATIONS_CACHE.entry_count()
 }
 
