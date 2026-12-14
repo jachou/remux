@@ -1421,6 +1421,19 @@ impl StreamService {
             .map(|id| *id)
     }
 
+    /// The release played by `play_session_id` for `item_id` / `media_source_id`, if known.
+    pub fn played_release(
+        ctx: &AppContext,
+        play_session_id: &str,
+        item_id: Uuid,
+        media_source_id: Option<&str>,
+    ) -> Option<Uuid> {
+        Self::selected_stream_for(ctx, play_session_id, item_id).or_else(|| {
+            let source = media_source_id.and_then(|id| Uuid::parse_str(id).ok())?;
+            Self::selected_stream_for(ctx, play_session_id, source).or(Some(source))
+        })
+    }
+
     /// Fallback for clients that omit PlaySessionId from the stream URL.
     /// Scoped by device, not user: two devices of one user can call
     /// PlaybackInfo for the same item with different capabilities, and each

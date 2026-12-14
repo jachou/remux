@@ -281,6 +281,20 @@ pub async fn report_playback_progress(
             .ctx
             .sessions
             .get(psid);
+        let progress_item_id = Some(data.item_id)
+            .filter(|id| !id.is_nil())
+            .or_else(|| before.as_ref().map(|s| s.item_id))
+            .filter(|id| !id.is_nil());
+        let release = progress_item_id.and_then(|item_id| {
+            crate::services::StreamService::played_release(
+                &state.ctx,
+                psid,
+                item_id,
+                data.media_source_id
+                    .as_deref()
+                    .or(before.as_ref().and_then(|p| p.media_source_id.as_deref())),
+            )
+        });
         let milestones = state
             .ctx
             .sessions
@@ -291,6 +305,7 @@ pub async fn report_playback_progress(
                 &session.user,
                 psid,
                 &data,
+                release,
             )
             .await
             .context_internal("failed to update progress")?;
@@ -1932,7 +1947,7 @@ mod e2e_tests {
         let runtime = media
             .runtime
             .unwrap();
-        let mut release = insert_test_source(&ctx.0).await;
+        let mut release = crate::integration_test::insert_test_source(&ctx.0).await;
         release
             .probe_data
             .as_mut()

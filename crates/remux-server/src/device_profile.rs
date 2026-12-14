@@ -1473,7 +1473,11 @@ fn hdr_tier(stream: Option<&MediaStream>) -> u8 {
         s.video_range_type
             .as_ref()
     }) {
-        Some(VideoRangeType::Dovi) | Some(VideoRangeType::DoviWithHdr10) => 5,
+        Some(VideoRangeType::Dovi)
+        | Some(VideoRangeType::DoviWithHdr10)
+        | Some(VideoRangeType::DoviWithHdr10Plus)
+        | Some(VideoRangeType::DoviWithEl)
+        | Some(VideoRangeType::DoviWithElHdr10Plus) => 5,
         Some(VideoRangeType::Hdr10Plus) => 4,
         Some(VideoRangeType::Hdr10) => 3,
         Some(VideoRangeType::Hlg) | Some(VideoRangeType::DoviWithHlg) => 2,

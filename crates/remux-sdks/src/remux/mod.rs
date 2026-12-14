@@ -5226,6 +5226,12 @@ pub enum VideoRangeType {
     DoviWithHlg,
     #[serde(rename = "DOVIWithSDR")]
     DoviWithSdr,
+    #[serde(rename = "DOVIWithHDR10Plus")]
+    DoviWithHdr10Plus,
+    #[serde(rename = "DOVIWithEL")]
+    DoviWithEl,
+    #[serde(rename = "DOVIWithELHDR10Plus")]
+    DoviWithElHdr10Plus,
     #[serde(rename = "HDR10Plus")]
     Hdr10Plus,
 }
@@ -5241,6 +5247,9 @@ impl VideoRangeType {
             Self::DoviWithHdr10 => "DOVIWithHDR10",
             Self::DoviWithHlg => "DOVIWithHLG",
             Self::DoviWithSdr => "DOVIWithSDR",
+            Self::DoviWithHdr10Plus => "DOVIWithHDR10Plus",
+            Self::DoviWithEl => "DOVIWithEL",
+            Self::DoviWithElHdr10Plus => "DOVIWithELHDR10Plus",
             Self::Hdr10Plus => "HDR10Plus",
         }
     }

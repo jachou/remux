@@ -420,6 +420,7 @@ impl PlaybackSessionManager {
         user: &db::User,
         psid: &str,
         data: &PlaybackInfo,
+        release: Option<uuid::Uuid>,
     ) -> anyhow::Result<ProgressMilestones> {
         let ps_snapshot = self.get(psid);
         let ps = match ps_snapshot.as_ref() {

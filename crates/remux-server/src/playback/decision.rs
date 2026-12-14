@@ -432,7 +432,7 @@ fn build_video_transcode(
             .as_deref()
     });
     let mut reasons = reasons.clone();
-    let audio_codec = if audio_codec.is_copy()
+    let audio_codec = if audio_codec == "copy"
         && permissions.audio_transcoding
         && !crate::api::hls::client_accepts_audio(
             source_audio_codec,
@@ -445,7 +445,7 @@ fn build_video_transcode(
             "source={}",
             source_audio_codec.unwrap_or_default()
         )));
-        CodecTarget::Transcode("aac".into())
+        "aac".to_string()
     } else {
         audio_codec
     };

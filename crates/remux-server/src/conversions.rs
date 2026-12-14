@@ -1001,7 +1001,7 @@ mod tests {
             guess_media_source_from_filename(name)
                 .media_streams
                 .into_iter()
-                .find(|s| s.type_ == api::MediaStreamType::Video)
+                .find(|s| s.type_ == Some(api::MediaStreamType::Video))
                 .and_then(|v| v.video_range_type)
         };
         use api::VideoRangeType as R;

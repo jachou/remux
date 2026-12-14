@@ -1967,7 +1967,6 @@ mod playback_threshold_tests {
                 at,
                 None,
                 None,
-                None,
                 media.runtime,
             )
         };
