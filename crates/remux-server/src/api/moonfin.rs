@@ -41,6 +41,15 @@ static TMDB_RECOMMENDATIONS_CACHE: LazyLock<moka::sync::Cache<(&'static str, i64
             .build()
     });
 
+/// Cached TMDB `/discover/movie?with_keywords=...` ID lists keyed by holiday slug.
+static TMDB_SEASONAL_CACHE: LazyLock<moka::sync::Cache<&'static str, Vec<i64>>> =
+    LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .time_to_live(Duration::from_secs(12 * 60 * 60))
+            .max_capacity(32)
+            .build()
+    });
+
 pub fn tmdb_recommendations_cache_entry_count() -> u64 {
     TMDB_RECOMMENDATIONS_CACHE.run_pending_tasks();
     TMDB_RECOMMENDATIONS_CACHE.entry_count()
@@ -848,6 +857,268 @@ pub async fn moonfin_items_similar(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoonfinSeasonalQuery {
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default, alias = "allyear")]
+    pub all_year: Option<bool>,
+}
+
+struct SeasonalSpec {
+    holiday: &'static str,
+    tmdb_keywords: &'static str,
+    title_terms: &'static [&'static str],
+}
+
+fn active_seasonal_spec(today: chrono::NaiveDate, all_year: bool) -> Option<SeasonalSpec> {
+    use chrono::Datelike;
+    let (m, d) = (today.month(), today.day());
+    let spec = match (m, d) {
+        (12, 1..=26) => Some(SeasonalSpec {
+            holiday: "christmas",
+            tmdb_keywords: "207317",
+            title_terms: &["christmas", "santa", "elf", "grinch", "scrooge", "home alone"],
+        }),
+        (12, 27..=31) | (1, 1..=3) => Some(SeasonalSpec {
+            holiday: "new_year",
+            tmdb_keywords: "613",
+            title_terms: &["new year"],
+        }),
+        (2, 7..=15) => Some(SeasonalSpec {
+            holiday: "valentines",
+            tmdb_keywords: "160488",
+            title_terms: &["valentine"],
+        }),
+        (3, 20..=31) | (4, 1..=15) => Some(SeasonalSpec {
+            holiday: "easter",
+            tmdb_keywords: "207268",
+            title_terms: &["easter"],
+        }),
+        (6, 28..=30) | (7, 1..=5) => Some(SeasonalSpec {
+            holiday: "independence_day",
+            tmdb_keywords: "10085",
+            title_terms: &["independence day", "fourth of july"],
+        }),
+        (10, 1..=31) | (11, 1..=2) => Some(SeasonalSpec {
+            holiday: "halloween",
+            tmdb_keywords: "3335",
+            title_terms: &["halloween", "trick 'r treat", "hocus pocus", "nightmare before"],
+        }),
+        (11, 15..=30) => Some(SeasonalSpec {
+            holiday: "thanksgiving",
+            tmdb_keywords: "4543",
+            title_terms: &["thanksgiving"],
+        }),
+        _ => None,
+    };
+
+    if spec.is_some() || !all_year {
+        return spec;
+    }
+
+    Some(match m {
+        12 | 1 | 2 => SeasonalSpec {
+            holiday: "winter",
+            tmdb_keywords: "6054|207317",
+            title_terms: &["winter", "snow"],
+        },
+        3 | 4 | 5 => SeasonalSpec {
+            holiday: "spring",
+            tmdb_keywords: "18035",
+            title_terms: &["spring"],
+        },
+        6 | 7 | 8 => SeasonalSpec {
+            holiday: "summer",
+            tmdb_keywords: "13088",
+            title_terms: &["summer"],
+        },
+        _ => SeasonalSpec {
+            holiday: "autumn",
+            tmdb_keywords: "10683",
+            title_terms: &["autumn", "fall"],
+        },
+    })
+}
+
+async fn fetch_tmdb_seasonal_movie_ids(state: &AppState, spec: &SeasonalSpec) -> Vec<i64> {
+    if let Some(cached) = TMDB_SEASONAL_CACHE.get(&spec.holiday) {
+        return cached;
+    }
+
+    let Ok(config) = db::Settings::get_config(&state.ctx.db).await else {
+        return Vec::new();
+    };
+    let Some(client) = common::tmdb_client_from_config(&config, &state.ctx.config.tmdb_base_url)
+    else {
+        return Vec::new();
+    };
+
+    let mut ids: Vec<i64> = Vec::with_capacity(60);
+    let mut seen: HashSet<i64> = HashSet::with_capacity(60);
+    for page in 1..=3u32 {
+        let ep = sdks::tmdb::DiscoverMovieEndpoint {
+            query: sdks::tmdb::DiscoverQuery {
+                with_keywords: Some(spec.tmdb_keywords.to_string()),
+                sort_by: Some("popularity.desc".to_string()),
+                vote_count_gte: Some(100),
+                include_adult: Some(false),
+                page: Some(page),
+                ..Default::default()
+            },
+        };
+        match client.execute(ep).await {
+            Ok(resp) => {
+                if resp.results.is_empty() {
+                    break;
+                }
+                for m in resp.results {
+                    if seen.insert(m.id) {
+                        ids.push(m.id);
+                    }
+                }
+            }
+            Err(e) => {
+                if page == 1 {
+                    warn!(holiday = spec.holiday, error = %e, "TMDB seasonal discover fetch failed");
+                }
+                break;
+            }
+        }
+    }
+
+    if !ids.is_empty() {
+        TMDB_SEASONAL_CACHE.insert(spec.holiday, ids.clone());
+    }
+    ids
+}
+
+/// Moonbase-compatible Seasonal Home row (`GET /Moonfin/Seasonal/Row`).
+/// Matches TMDB holiday keyword discover results (12h RAM cache) against playable
+/// movies in Remux's library, with a lightweight local title/tag backfill.
+#[get("/moonfin/seasonal/row")]
+pub async fn moonfin_seasonal_row(
+    State(state): State<AppState>,
+    session: auth::AuthSession,
+    Query(q): Query<MoonfinSeasonalQuery>,
+) -> Result<impl IntoResponse> {
+    let country = q
+        .country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("US")
+        .to_ascii_uppercase();
+    let all_year = q.all_year.unwrap_or(false);
+    let today = chrono::Utc::now().date_naive();
+
+    let Some(spec) = active_seasonal_spec(today, all_year) else {
+        return Ok(Json(json!({
+            "holiday": null,
+            "country": country,
+            "items": [],
+            "suggestions": [],
+        })));
+    };
+
+    const LIMIT: usize = 24;
+    let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(LIMIT);
+    let mut seen_ids: HashSet<Uuid> = HashSet::with_capacity(LIMIT);
+
+    // 1. TMDB Discover holiday keywords intersected with Remux library.
+    let tmdb_ids = fetch_tmdb_seasonal_movie_ids(&state, &spec).await;
+    if !tmdb_ids.is_empty() {
+        let matched = db::Media::find_ids_by_tmdb_ids(
+            &state.ctx.db,
+            &db::MediaKind::Movie,
+            &tmdb_ids,
+            &Uuid::nil(),
+            &session.user,
+        )
+        .await?;
+
+        let tmdb_to_media: HashMap<i64, Uuid> = matched.into_iter().collect();
+        for tid in tmdb_ids {
+            if ordered_ids.len() >= LIMIT {
+                break;
+            }
+            if let Some(&mid) = tmdb_to_media.get(&tid) {
+                if seen_ids.insert(mid) {
+                    ordered_ids.push(mid);
+                }
+            }
+        }
+    }
+
+    // 2. Local title fallback if the trending catalogs hold few holiday titles.
+    if ordered_ids.len() < LIMIT && !spec.title_terms.is_empty() {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id FROM media WHERE kind = 'movie' AND (",
+        );
+        for (idx, term) in spec.title_terms.iter().enumerate() {
+            if idx > 0 {
+                qb.push(" OR ");
+            }
+            qb.push("LOWER(title) LIKE ");
+            qb.push_bind(format!("%{term}%"));
+        }
+        qb.push(") ORDER BY COALESCE(popularity, 0) DESC LIMIT ");
+        qb.push_bind(LIMIT as i64);
+
+        if let Ok(local_ids) = qb.build_query_scalar::<Uuid>().fetch_all(&state.ctx.db).await {
+            for mid in local_ids {
+                if ordered_ids.len() >= LIMIT {
+                    break;
+                }
+                if seen_ids.insert(mid) {
+                    ordered_ids.push(mid);
+                }
+            }
+        }
+    }
+
+    if ordered_ids.is_empty() {
+        return Ok(Json(json!({
+            "holiday": spec.holiday,
+            "country": country,
+            "items": [],
+            "suggestions": [],
+        })));
+    }
+
+    let filter = db::MediaFilter {
+        id: Some(ordered_ids.clone()),
+        user_id: Some(session.user.id),
+        include_user_state: true,
+        include_relations: true,
+        include_people: Some(false),
+        include_tags: Some(false),
+        ..Default::default()
+    };
+    let result = db::Media::get_by_filter(&state.ctx.db, &filter).await?;
+
+    let rank_map: HashMap<Uuid, usize> = ordered_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &mid)| (mid, idx))
+        .collect();
+
+    let mut items: Vec<api::BaseItemDto> = result
+        .records
+        .into_iter()
+        .map(|m| api::db_media_to_item_for_list(m, false, None))
+        .collect();
+    items.sort_by_key(|item| rank_map.get(&item.id).copied().unwrap_or(usize::MAX));
+
+    Ok(Json(json!({
+        "holiday": spec.holiday,
+        "country": country,
+        "items": api::items::serialize_item_list(&items, None),
+        "suggestions": [],
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,5 +1310,61 @@ mod tests {
         assert_eq!(resp["TotalRecordCount"], json!(2));
 
         TMDB_RECOMMENDATIONS_CACHE.invalidate(&("movie", 900_001));
+    }
+
+    #[test]
+    fn active_seasonal_spec_matches_holidays_and_all_year() {
+        let d = |m, day| chrono::NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        assert_eq!(active_seasonal_spec(d(12, 13), false).unwrap().holiday, "christmas");
+        assert_eq!(active_seasonal_spec(d(12, 31), false).unwrap().holiday, "new_year");
+        assert_eq!(active_seasonal_spec(d(10, 31), false).unwrap().holiday, "halloween");
+        assert_eq!(active_seasonal_spec(d(11, 25), false).unwrap().holiday, "thanksgiving");
+        assert_eq!(active_seasonal_spec(d(2, 14), false).unwrap().holiday, "valentines");
+        assert!(active_seasonal_spec(d(8, 10), false).is_none());
+        assert_eq!(active_seasonal_spec(d(8, 10), true).unwrap().holiday, "summer");
+    }
+
+    #[tokio::test]
+    async fn moonfin_seasonal_row_returns_cached_tmdb_items_in_order() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let now = chrono::Utc::now().naive_utc();
+
+        let Some(spec) = active_seasonal_spec(chrono::Utc::now().date_naive(), true) else {
+            return;
+        };
+
+        let m1 = Uuid::new_v4();
+        let m2 = Uuid::new_v4();
+        for (id, title, tmdb) in [(m1, "Holiday First", 910_001), (m2, "Holiday Second", 910_002)] {
+            let mut m = db::Media {
+                id,
+                title: title.to_string(),
+                kind: db::MediaKind::Movie,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(tmdb),
+                    ..Default::default()
+                },
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            };
+            m.save(&guard.0.db).await.unwrap();
+        }
+
+        TMDB_SEASONAL_CACHE.insert(spec.holiday, vec![910_002, 910_001]);
+        let resp: Value = server
+            .get("/moonfin/seasonal/row?country=US&allYear=true")
+            .add_header("Authorization", &auth)
+            .await
+            .json();
+        assert_eq!(resp["holiday"], json!(spec.holiday));
+        assert_eq!(resp["country"], json!("US"));
+        let items = resp["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["Name"], json!("Holiday Second"));
+        assert_eq!(items[1]["Name"], json!("Holiday First"));
+
+        TMDB_SEASONAL_CACHE.invalidate(&spec.holiday);
     }
 }
