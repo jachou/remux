@@ -414,17 +414,33 @@ pub async fn users_authenticatebyname(
             .into_response());
     }
 
-    let Some(user) = User::authenticate(
-        &state
-            .ctx
-            .db,
-        username,
-        data.pw
-            .as_deref()
-            .unwrap_or(""),
-    )
-    .await?
-    else {
+    let pw = data
+        .pw
+        .as_deref()
+        .unwrap_or("");
+    let is_lan = !crate::fast_start::is_remote_client(&headers);
+
+    let authenticated_user = if is_lan && pw.is_empty() && !username.trim().is_empty() {
+        User::get_by_username(
+            &state
+                .ctx
+                .db,
+            username.trim(),
+        )
+        .await?
+        .filter(User::allows_lan_passwordless)
+    } else {
+        User::authenticate(
+            &state
+                .ctx
+                .db,
+            username.trim(),
+            pw,
+        )
+        .await?
+    };
+
+    let Some(user) = authenticated_user else {
         record_login_failure(&LOGIN_FAIL_BY_IP, &ip);
         if !user_key.is_empty() {
             record_login_failure(&LOGIN_FAIL_BY_USER, &user_key);
@@ -1482,8 +1498,47 @@ pub async fn update_user(
 // ===== Route aliases (same handler, different path) =====
 
 #[get("/users/public")]
-pub async fn users_public() -> Result<impl IntoResponse> {
-    Ok(Json::<Vec<api::UserDto>>(vec![]).into_response())
+pub async fn users_public(
+    headers: axum::http::HeaderMap,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse> {
+    if crate::fast_start::is_remote_client(&headers) {
+        return Ok(Json::<Vec<api::UserDto>>(vec![]).into_response());
+    }
+
+    let users: Vec<db::User> = db::User::get_by_filter(
+        &state
+            .ctx
+            .db,
+        &db::UserFilter::default(),
+    )
+    .await?
+    .records
+    .into_iter()
+    .filter(|u| !u.is_disabled() && !u.is_hidden_from_login())
+    .collect();
+
+    let mut dtos = user_dtos(
+        &state
+            .ctx
+            .db,
+        &state
+            .ctx
+            .config
+            .data_dir,
+        users,
+    )
+    .await?;
+
+    for dto in &mut dtos {
+        dto.has_configured_password = true;
+        dto.has_password = dto
+            .configuration
+            .as_ref()
+            .is_some_and(|c| c.enable_local_password);
+    }
+
+    Ok(Json(dtos).into_response())
 }
 
 #[get("/users/{user_id}")]
@@ -5951,6 +6006,96 @@ mod e2e_tests {
             .expect_failure()
             .await
             .assert_status(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn lan_passwordless_login_and_public_users_respect_remote_and_config() {
+        let (server, _guard, token) = authenticated_server().await;
+        let admin_auth = auth_header_with_token(&token);
+
+        // 1. On LAN, GET /users/public returns visible users with HasPassword=false by default
+        let pub_lan = server.get("/users/public").await;
+        pub_lan.assert_status_ok();
+        let pub_users: Vec<serde_json::Value> = pub_lan.json();
+        assert!(!pub_users.is_empty());
+        let test_tile = pub_users
+            .iter()
+            .find(|u| u["Name"] == "test")
+            .expect("test user in /users/public");
+        assert_eq!(test_tile["HasPassword"], false);
+        assert_eq!(test_tile["HasConfiguredPassword"], true);
+        let user_id = test_tile["Id"].as_str().unwrap();
+
+        // 2. From remote WAN / Cloudflare Tunnel, GET /users/public returns empty list
+        let pub_wan = server
+            .get("/users/public")
+            .add_header("cf-connecting-ip", HeaderValue::from_static("198.51.100.77"))
+            .await;
+        pub_wan.assert_status_ok();
+        let wan_users: Vec<serde_json::Value> = pub_wan.json();
+        assert!(wan_users.is_empty());
+
+        // 3. On LAN, empty password logs in (case-insensitive username) when EnableLocalPassword=false
+        let lan_login = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "TEST", "Pw": "" }))
+            .await;
+        lan_login.assert_status_ok();
+        assert!(
+            lan_login.json::<serde_json::Value>()["AccessToken"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        // 4. From remote WAN / Cloudflare Tunnel, empty password MUST be rejected (401)
+        server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .add_header("cf-connecting-ip", HeaderValue::from_static("198.51.100.77"))
+            .json(&json!({ "Username": "test", "Pw": "" }))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        // 5. Setting EnableLocalPassword=true re-enables password requirement on LAN
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&admin_auth).unwrap(),
+            )
+            .json(&json!({
+                "EnableLocalPassword": true,
+                "PlayDefaultAudioTrack": true,
+                "HidePlayedInLatest": true,
+                "RememberAudioSelections": true,
+                "RememberSubtitleSelections": true,
+                "EnableNextEpisodeAutoPlay": true
+            }))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+
+        let pub_lan_after = server.get("/users/public").await;
+        let pub_after_users: Vec<serde_json::Value> = pub_lan_after.json();
+        assert_eq!(pub_after_users[0]["HasPassword"], true);
+
+        server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "test", "Pw": "" }))
+            .expect_failure()
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
     }
 }
 

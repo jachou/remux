@@ -192,7 +192,7 @@ impl User {
             r#"
         SELECT *
         FROM users
-        WHERE username = ?1
+        WHERE username = ?1 COLLATE NOCASE
         "#,
         )
         .bind(username)
@@ -300,6 +300,20 @@ impl User {
         self.policy
             .as_ref()
             .is_some_and(|p| p.is_disabled)
+    }
+
+    pub fn is_hidden_from_login(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.is_hidden)
+    }
+
+    pub fn allows_lan_passwordless(&self) -> bool {
+        !self.is_disabled()
+            && !self
+                .configuration
+                .as_ref()
+                .is_some_and(|c| c.enable_local_password)
     }
 
     pub async fn authenticate(
