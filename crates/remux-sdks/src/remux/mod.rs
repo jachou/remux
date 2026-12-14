@@ -3200,7 +3200,7 @@ impl MediaSourceInfo {
                 self.default_audio_stream_index = self
                     .media_streams
                     .iter()
-                    .find(|s| matches!(s.type_, MediaStreamType::Audio))
+                    .find(|s| matches!(s.type_, Some(MediaStreamType::Audio)))
                     .map(|s| s.index);
             }
         }
@@ -9054,12 +9054,12 @@ mod tests {
         let mut src = MediaSourceInfo {
             media_streams: vec![
                 MediaStream {
-                    type_: MediaStreamType::Video,
+                    type_: Some(MediaStreamType::Video),
                     index: 0,
                     ..Default::default()
                 },
                 MediaStream {
-                    type_: MediaStreamType::Audio,
+                    type_: Some(MediaStreamType::Audio),
                     index: 1,
                     ..Default::default()
                 },
@@ -9069,7 +9069,7 @@ mod tests {
         src.resolve_default_streams(&user_cfg(), None, None, None, None, None, None);
         assert_eq!(src.default_audio_stream_index, Some(1));
         assert!(
-            !src.media_streams[1].is_default,
+            src.media_streams[1].is_default != Some(true),
             "the container's flag is left as it is"
         );
     }

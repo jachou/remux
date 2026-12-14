@@ -1847,10 +1847,6 @@ where
                         id = %stream2.id,
                         "probe returned no audio or video stream, trying the next source"
                     );
-                    if !is_retry {
-                        primary_error =
-                            Some(anyhow!("probe returned no audio or video stream"));
-                    }
                     continue;
                 }
                 if !segments.is_empty() {
@@ -2224,7 +2220,7 @@ mod probe_tests {
         Ok((
             api::MediaSourceInfo {
                 media_streams: vec![MediaStream {
-                    type_: MediaStreamType::Data,
+                    type_: Some(MediaStreamType::Data),
                     ..Default::default()
                 }],
                 ..Default::default()
