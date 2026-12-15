@@ -378,8 +378,13 @@ pub async fn shows_nextup(
 
         next_ep = if let Some(pos) = last_played_pos {
             episodes
-                .get(pos + 1)
-                .filter(|e| !is_unreleased_episode(e, threshold))
+                .get(pos + 1..)
+                .and_then(|rest| {
+                    rest.iter().find(|e| {
+                        !is_unreleased_episode(e, threshold)
+                            && e.parent_idx.is_none_or(|s| s > 0)
+                    })
+                })
         } else if !disable_first {
             // Nothing watched yet — show first regular (Season 1+) episode,
             // skipping Season 0 specials just like Jellyfin server does.
@@ -390,7 +395,6 @@ pub async fn shows_nextup(
                     e.parent_idx
                         .map_or(true, |s| s > 0)
                 })
-                .or_else(|| episodes.iter().find(|e| !is_unreleased_episode(e, threshold)))
         } else {
             None
         };
@@ -601,8 +605,13 @@ pub(crate) async fn next_up_candidates(
                 .rposition(|e| state_for(e).map_or(false, |s| s.play_count > 0));
             if let Some(pos) = last_played_pos {
                 let candidate = episodes
-                    .get(pos + 1)
-                    .filter(|e| !is_unreleased_episode(e, threshold));
+                    .get(pos + 1..)
+                    .and_then(|rest| {
+                        rest.iter().find(|e| {
+                            !is_unreleased_episode(e, threshold)
+                                && e.parent_idx.is_none_or(|s| s > 0)
+                        })
+                    });
                 // Mirror Jellyfin: when EnableResumable=false, skip a candidate that
                 // is already in-progress — the user should resume or mark it watched.
                 next_ep = if !enable_resumable {
@@ -3369,5 +3378,220 @@ pub(crate) mod test {
                 Some(expected.len() as i64)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shows_episodes_preserves_explicit_limit_250() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::header::HeaderValue;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let mut series = db::Media {
+            title: "Long Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt7900001".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+        let season_id = crate::common::stable_media_uuid(
+            &db::MediaKind::Season,
+            &format!("{}:1", series.id),
+        );
+        let mut season = db::Media {
+            id: season_id,
+            title: "Season 1".into(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(1),
+            ..Default::default()
+        };
+        season
+            .save(db)
+            .await
+            .unwrap();
+        let aired = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0);
+        for idx in 1..=260i64 {
+            let mut ep = db::Media {
+                title: format!("Ep {idx}"),
+                kind: db::MediaKind::Episode,
+                parent_id: Some(season_id),
+                grandparent_id: Some(series.id),
+                parent_idx: Some(1),
+                idx: Some(idx),
+                released_at: aired,
+                ..Default::default()
+            };
+            ep.save(db)
+                .await
+                .unwrap();
+        }
+
+        let resp = server
+            .get(&format!("/shows/{}/episodes?limit=250", series.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            250,
+            "explicit limit=250 must not be cleared"
+        );
+        assert_eq!(body["TotalRecordCount"], 260);
+    }
+
+    #[tokio::test]
+    async fn next_up_skips_s00_specials_when_special_is_played() {
+        use chrono::NaiveDate;
+        use http::header::HeaderValue;
+
+        let (server, guard, token) =
+            crate::integration_test::authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = crate::integration_test::auth_header_with_token(&token);
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+
+        let mut series = db::Media {
+            title: "Specials NextUp Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt8888001".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut s0 = db::Media {
+            title: "Specials".into(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(0),
+            ..Default::default()
+        };
+        s0.save(db)
+            .await
+            .unwrap();
+
+        let mut s1 = db::Media {
+            title: "Season 1".into(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(1),
+            ..Default::default()
+        };
+        s1.save(db)
+            .await
+            .unwrap();
+
+        let aired = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+
+        let mut s0e1 = db::Media {
+            title: "S00E01".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(s0.id),
+            grandparent_id: Some(series.id),
+            parent_idx: Some(0),
+            idx: Some(1),
+            released_at: Some(aired),
+            digital_released_at: Some(aired),
+            ..Default::default()
+        };
+        s0e1.save(db)
+            .await
+            .unwrap();
+
+        let mut s0e2 = db::Media {
+            title: "S00E02".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(s0.id),
+            grandparent_id: Some(series.id),
+            parent_idx: Some(0),
+            idx: Some(2),
+            released_at: Some(aired),
+            digital_released_at: Some(aired),
+            ..Default::default()
+        };
+        s0e2.save(db)
+            .await
+            .unwrap();
+
+        let mut s1e1 = db::Media {
+            title: "S01E01".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(s1.id),
+            grandparent_id: Some(series.id),
+            parent_idx: Some(1),
+            idx: Some(1),
+            released_at: Some(aired),
+            digital_released_at: Some(aired),
+            ..Default::default()
+        };
+        s1e1.save(db)
+            .await
+            .unwrap();
+
+        let state = db::UserMediaState {
+            user_id,
+            media_id: s0e1.id,
+            play_count: 1,
+            played_at: Some(aired),
+            last_played_at: Some(aired),
+            ..Default::default()
+        };
+        state
+            .save(db)
+            .await
+            .unwrap();
+
+        let resp: serde_json::Value = server
+            .get(&format!("/shows/nextup?SeriesId={}", series.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        let items = resp["Items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 1, "expected 1 next-up episode: {resp}");
+        assert_eq!(
+            items[0]["Name"].as_str(),
+            Some("S01E01"),
+            "NextUp should skip S00E02 special and recommend S01E01"
+        );
     }
 }
