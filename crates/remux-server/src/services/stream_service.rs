@@ -948,40 +948,28 @@ impl StreamService {
             .ok();
         }
 
-        // Addon subtitles are fetched for every candidate that is probed or
-        // already has real probe data: those are the sources that list
-        // embedded tracks, so they must list the add-on ones too or a
-        // download would rebuild a different menu than the one advertised.
-        // The fetches start now, concurrently, so each overlaps the probe
-        // loop below instead of adding to it.
+        // Fetch addon subtitles at most ONCE per PlaybackInfo — for the primary
+        // candidate that will actually be probed/played (`preferred_probe_id`, or
+        // the first candidate needing external subtitles). All other candidates
+        // reuse `cached_external_subtitles` below instead of fanning out N
+        // concurrent subtitle addon requests with per-release cache keys (which
+        // stalled PlaybackInfo >1s and burned 7–14x Wyzie quota per play).
+        // If a user explicitly selects an alternate source, `preferred_probe_id`
+        // points to that source and fetches its release-specific subtitles.
         let dp_ref = ranking.and_then(|r| r.device_profile);
         let sub_langs = probe_cfg
             .subtitle_languages
             .clone()
             .unwrap_or_default();
 
-        let mut subtitle_fetches: std::collections::HashMap<
-            Uuid,
-            tokio::task::JoinHandle<Vec<crate::addons::SubtitleInfo>>,
-        > = sel
+        let primary_sub_candidate = sel
             .candidates
             .iter()
-            .filter(|stream| {
-                let probed =
-                    !preferred_probe_id.is_some_and(|preferred| stream.id != preferred);
-                let real_probe_data = stream
-                    .probe_data
-                    .as_ref()
-                    .is_some_and(|pd| {
-                        pd.video_stream()
-                            .is_some()
-                            && !pd.is_filename_guess()
-                    });
-                if !probed && !real_probe_data {
+            .find(|stream| {
+                let is_preferred = preferred_probe_id.map_or(true, |preferred| stream.id == preferred);
+                if !is_preferred {
                     return false;
                 }
-                // Smart skip: if deduplication is enabled and candidate is already probed in cache
-                // with embedded subtitles deliverable to this client profile, skip external fetch.
                 if dedup_subtitles {
                     if let Some(ref pd) = stream.probe_data {
                         if is_reusable_probe_cache(pd)
@@ -989,14 +977,20 @@ impl StreamService {
                         {
                             tracing::debug!(
                                 stream_id = %stream.id,
-                                "Stream has matching embedded subtitles in DB cache; skipping external subtitle fetch"
+                                "Primary stream has matching embedded subtitles in DB cache; skipping external subtitle fetch"
                             );
                             return false;
                         }
                     }
                 }
                 true
-            })
+            });
+
+        let mut subtitle_fetches: std::collections::HashMap<
+            Uuid,
+            tokio::task::JoinHandle<Vec<crate::addons::SubtitleInfo>>,
+        > = primary_sub_candidate
+            .into_iter()
             .filter_map(|stream| {
                 let mut media = item
                     .clone()
@@ -1095,9 +1089,12 @@ impl StreamService {
             };
 
             // Smart check:
-            // 1. If external subtitles were NOT fetched, and the probed source turns out
+            // 1. If external subtitles were NOT fetched, and the primary/probed source turns out
             //    to have NO matching embedded subtitles, fetch on demand (only if subtitle addons exist).
-            if external_subtitles.is_empty()
+            //    Never stall PlaybackInfo on skipped alternate candidates when the primary already
+            //    has embedded subtitles.
+            if !skip_probe
+                && external_subtitles.is_empty()
                 && cached_external_subtitles.is_none()
                 && self.ctx.addons.has_subtitle_addons()
                 && !has_matching_embedded_subtitles_for_profile(&source, &sub_langs, dp_ref)

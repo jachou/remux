@@ -22,7 +22,22 @@ pub const FAST_START_4K_HEAD_SIZE: usize = 64 * 1024 * 1024;
 pub const FAST_START_HEAD_SIZE: usize = FAST_START_DEFAULT_HEAD_SIZE;
 
 /// Tail buffer size for MKV Cues / seekhead index: 2 MB.
+/// Size of the tail/end-of-file buffer to pre-warm (2 MB) for normal files
+/// so MKV Cues/SeekHead requests hit RAM instantly.
 pub const FAST_START_TAIL_SIZE: usize = 2 * 1024 * 1024;
+/// Larger tail buffer (8 MB) for big 4K UHD Remuxes (>= 10 GiB), whose MKV Cues
+/// index at EOF can exceed 4 MB (e.g. 69 GB Blu-ray Remuxes).
+pub const FAST_START_LARGE_TAIL_SIZE: usize = 8 * 1024 * 1024;
+pub const FAST_START_LARGE_TAIL_THRESHOLD: u64 = 10 * 1024 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn tail_buffer_size_for_file(total_size: u64) -> usize {
+    if total_size >= FAST_START_LARGE_TAIL_THRESHOLD {
+        FAST_START_LARGE_TAIL_SIZE
+    } else {
+        FAST_START_TAIL_SIZE
+    }
+}
 
 /// Head buffer size in bytes for standard 1080p Continue Watching / resume streams: 24 MB.
 /// Provides plenty of headroom (~25s of 1080p bitstream) to parse container headers and tracks.
@@ -1123,8 +1138,9 @@ pub async fn prewarm_fast_start(
     let in_flight_tail = in_flight.clone();
     let direct_cdn_url_tail = direct_cdn_url.clone();
     let tail_fut = async move {
-        let res = if total_size > FAST_START_TAIL_SIZE as u64 {
-            let tail_start = total_size - FAST_START_TAIL_SIZE as u64;
+        let tail_size = tail_buffer_size_for_file(total_size) as u64;
+        let res = if total_size > tail_size {
+            let tail_start = total_size - tail_size;
             let tail_range = format!("bytes={}-{}", tail_start, total_size - 1);
             let mut tail_req = PREWARM_CLIENT.get(&direct_cdn_url_tail);
             for (k, v) in request_headers {
@@ -2444,7 +2460,7 @@ fn is_tail_range(range_str: &str, total_size: u64) -> bool {
     let Some((start, _)) = parse_range_bounds(range_str, total_size) else {
         return false;
     };
-    let tail_start = total_size.saturating_sub(FAST_START_TAIL_SIZE as u64);
+    let tail_start = total_size.saturating_sub(tail_buffer_size_for_file(total_size) as u64);
     start >= tail_start && start < total_size
 }
 
@@ -4050,5 +4066,33 @@ mod tests {
         // Normal mid-resume open-ended request (> 64 KB remaining) still hits RAM.
         let resume_mid = format!("bytes={}-", resume_start + 1024 * 1024);
         assert!(is_resume_range(&resume_mid, resume_buf.as_ref(), total_size));
+    }
+
+    #[test]
+    fn tail_buffer_scales_for_large_remuxes() {
+        // Normal episodes / WEB-DLs (< 10 GiB) stay at 2 MiB tail.
+        let ep_size: u64 = 1_484_559_657;
+        assert_eq!(tail_buffer_size_for_file(ep_size), FAST_START_TAIL_SIZE);
+        assert!(is_tail_range(
+            &format!("bytes={}-{}", ep_size - 250_000, ep_size - 1),
+            ep_size
+        ));
+        assert!(!is_tail_range(
+            &format!("bytes={}-{}", ep_size - 3 * 1024 * 1024, ep_size - 1),
+            ep_size
+        ));
+
+        // Large 4K UHD Remuxes (>= 10 GiB, e.g. 69.3 GB F1) use 8 MiB tail so
+        // 4.25 MiB MKV Cues reads hit RAM instead of redirecting to CDN.
+        let remux_size: u64 = 69_335_122_706;
+        assert_eq!(tail_buffer_size_for_file(remux_size), FAST_START_LARGE_TAIL_SIZE);
+        assert!(is_tail_range(
+            &format!("bytes={}-{}", remux_size - 4_249_714, remux_size - 1),
+            remux_size
+        ));
+        assert!(!is_tail_range(
+            &format!("bytes={}-{}", remux_size - 9 * 1024 * 1024, remux_size - 1),
+            remux_size
+        ));
     }
 }
