@@ -195,6 +195,21 @@ pub(crate) fn quality_ordered_probe_pool(streams: &[db::Media]) -> Vec<db::Media
     pool
 }
 
+/// `streams` in the same order, except that releases whose probe failed
+/// recently go last (see `probe_failed_recently`), so neither auto-play nor a
+/// group's pick starts with one.
+fn below_failed_probes(
+    streams: Vec<db::Media>,
+    store: &remux_utils::Store,
+) -> Vec<db::Media> {
+    let (failed, rest): (Vec<_>, Vec<_>) = streams
+        .into_iter()
+        .partition(|s| crate::playback::probe::probe_failed_recently(store, &s.id));
+    rest.into_iter()
+        .chain(failed)
+        .collect()
+}
+
 /// A track PlaybackInfo listed for a session.
 #[derive(Clone)]
 struct AdvertisedTrack {
@@ -453,6 +468,12 @@ impl StreamService {
         let raw = self
             .ranked(raw, ranking, prefs)
             .await;
+        let raw = below_failed_probes(
+            raw,
+            &self
+                .ctx
+                .store,
+        );
         let streams = db::StreamGroup::filter_sources(
             &self
                 .ctx
@@ -4100,5 +4121,43 @@ mod tests {
         );
 
         super::clear_recent_preemptive_probe(unique_item_id);
+    }
+
+    /// A release whose probe just failed goes below the others, keeping their
+    /// order, so the next PlaybackInfo doesn't start with it again.
+    #[test]
+    fn a_release_whose_probe_failed_goes_last() {
+        let store = remux_utils::Store::new(16);
+        let release = |title: &str| db::Media {
+            id: uuid::Uuid::new_v4(),
+            title: title.to_string(),
+            ..Default::default()
+        };
+        let (broken, second, third) =
+            (release("broken"), release("second"), release("third"));
+        let ranked = vec![broken.clone(), second.clone(), third.clone()];
+        let ids = |streams: Vec<db::Media>| {
+            streams
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            ids(below_failed_probes(ranked.clone(), &store)),
+            vec![broken.id, second.id, third.id]
+        );
+        store.save(
+            format!("probe_failed:{}", broken.id),
+            (),
+            std::time::Duration::from_secs(60),
+        );
+        assert!(crate::playback::probe::probe_failed_recently(
+            &store, &broken.id
+        ));
+        assert_eq!(
+            ids(below_failed_probes(ranked, &store)),
+            vec![second.id, third.id, broken.id]
+        );
     }
 }
