@@ -3578,8 +3578,11 @@ fn match_probe_version<'a>(
     // Torrent: match by info_hash + file_idx. Covers both raw Torrent descriptors and
     // debrid Http streams where the hash comes from AIOStreams streamData.
     if let Some((hash, hash_file_idx)) = si.torrent_identity() {
+        // RemuxDB can tie a hash to a probe of another file. A version whose
+        // size the listing cannot explain is never this release.
         if let Some(v) = versions
             .iter()
+            .filter(|v| !crate::stream::sizes_disagree(si.size, v.size))
             .find(|v| {
                 v.sources
                     .iter()
