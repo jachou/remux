@@ -210,10 +210,15 @@ fn now_unix_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Moonfin companion plugin ping endpoint: advertises settings sync support while
-/// keeping unimplemented optional features (Seerr, games, watchparty, etc.) disabled.
+/// Moonfin companion plugin ping endpoint: advertises settings sync, TMDB extras
+/// (when a TMDB key is configured), and recommendations while keeping
+/// unimplemented optional features (Seerr, games, watchparty, etc.) disabled.
 #[get("/moonfin/ping")]
-pub async fn moonfin_ping(_session: auth::AuthSession) -> Result<impl IntoResponse> {
+pub async fn moonfin_ping(
+    State(state): State<AppState>,
+    _session: auth::AuthSession,
+) -> Result<impl IntoResponse> {
+    let tmdb_ok = super::moonfin_tmdb::tmdb_api_key(&state).await.is_some();
     Ok(Json(MoonfinPingResponse {
         installed: true,
         version: "1.0.0.0",
@@ -222,11 +227,11 @@ pub async fn moonfin_ping(_session: auth::AuthSession) -> Result<impl IntoRespon
         seerr_enabled: false,
         seerr_url: None,
         mdblist_available: false,
-        tmdb_available: false,
-        tmdb_thumbs_supported: false,
-        tmdb_person_links_supported: false,
-        tmdb_reviews_supported: false,
-        tmdb_details_supported: false,
+        tmdb_available: tmdb_ok,
+        tmdb_thumbs_supported: tmdb_ok,
+        tmdb_person_links_supported: tmdb_ok,
+        tmdb_reviews_supported: tmdb_ok,
+        tmdb_details_supported: tmdb_ok,
         discover_charts_supported: false,
         messages_supported: false,
         pin_supported: false,

@@ -20,6 +20,7 @@ pub mod logs;
 pub mod lyrics;
 pub mod metadata;
 pub mod moonfin;
+pub mod moonfin_tmdb;
 pub mod movies;
 pub mod music;
 pub mod networking;
