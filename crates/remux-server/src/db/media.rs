@@ -5928,7 +5928,7 @@ impl Media {
                              ('actor', 'director', 'writer', 'producer', 'creator'))",
                         );
                     }
-                    g_qb.push(" ORDER BY mr.left_media_id, mr.weight");
+                    g_qb.push(" ORDER BY mr.left_media_id, CASE WHEN mr.role = 'actor' THEN 0 ELSE 1 END, mr.weight");
                     rows.extend(
                         g_qb.build()
                             .fetch_all(db)
