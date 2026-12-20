@@ -1204,6 +1204,32 @@ impl UserMediaState {
         subtitle_idx: Option<i64>,
         runtime_seconds: Option<i64>,
     ) -> Result<bool> {
+        Self::update_playback_with_outro(
+            db,
+            user,
+            media,
+            position_ticks,
+            audio_idx,
+            subtitle_idx,
+            runtime_seconds,
+            None,
+        )
+        .await
+    }
+
+    /// Same as [`Self::update_playback`], but also marks the item played when
+    /// `position_ticks` is at or past a positive `outro_start_ticks` (credits).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_playback_with_outro(
+        db: &SqlitePool,
+        user: &User,
+        media: &super::Media,
+        position_ticks: i64,
+        audio_idx: Option<i64>,
+        subtitle_idx: Option<i64>,
+        runtime_seconds: Option<i64>,
+        outro_start_ticks: Option<i64>,
+    ) -> Result<bool> {
         let mut ms = Self::get_or_new(db, user, media).await?;
         let was_blank = ms.is_blank();
         let prev_pos = ms.playback_position;
@@ -1219,8 +1245,10 @@ impl UserMediaState {
             ms.subtitle_idx = Some(idx);
         }
 
+        let crossed_outro = outro_start_ticks.is_some_and(|start| start > 0 && position_ticks >= start);
+
         // Apply the resume and played thresholds from the server config.
-        let crossed_played_threshold = if let Some(runtime) = runtime_seconds {
+        let crossed_played_threshold = if crossed_outro || runtime_seconds.is_some() {
             let server_config = Settings::get_config_or_default(db).await;
             let min_pct = server_config
                 .min_resume_pct
@@ -1232,19 +1260,22 @@ impl UserMediaState {
                 .min_resume_duration_seconds
                 .unwrap_or(90);
 
-            // Past the played percentage, or within a second of the end, as
-            // in Jellyfin's `UpdatePlayState`.
-            let played = runtime > 0
-                && (position_seconds >= runtime * max_pct / 100
-                    || position_ticks >= (runtime - 1) * 10_000_000);
+            // Past the outro start, past the played percentage, or within a
+            // second of the end, as in Jellyfin's `UpdatePlayState`.
+            let played = crossed_outro
+                || runtime_seconds.is_some_and(|runtime| {
+                    runtime > 0
+                        && (position_seconds >= runtime * max_pct / 100
+                            || position_ticks >= (runtime - 1) * 10_000_000)
+                });
             // Cap the minimum resume threshold at 2 minutes so stopping a long movie
             // (e.g. 3 hours, where 5% would be 9 minutes) after a few minutes still
             // preserves Continue Watching progress.
             const MAX_MIN_RESUME_SECONDS: i64 = 120;
-            let min_resume_seconds = (runtime * min_pct / 100).min(MAX_MIN_RESUME_SECONDS);
-            let no_resume = runtime > 0
-                && (runtime < min_duration
-                    || position_seconds < min_resume_seconds);
+            let no_resume = runtime_seconds.is_some_and(|runtime| {
+                let min_resume_seconds = (runtime * min_pct / 100).min(MAX_MIN_RESUME_SECONDS);
+                runtime > 0 && (runtime < min_duration || position_seconds < min_resume_seconds)
+            });
 
             if played {
                 ms.playback_position = 0;

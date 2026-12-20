@@ -667,7 +667,7 @@ impl PlaybackSessionManager {
     /// Returns whether this stop crossed the watched threshold.
     pub async fn stopped(
         &self,
-        db: &sqlx::SqlitePool,
+        ctx: &crate::AppContext,
         user: &db::User,
         psid: &str,
         data: &PlaybackInfo,
@@ -691,7 +691,7 @@ impl PlaybackSessionManager {
             });
 
         let played =
-            Self::persist_stop(db, user, item_id, final_ticks, release).await?;
+            Self::persist_stop(ctx, user, item_id, final_ticks, release).await?;
 
         let position_source = if data
             .position_ticks
@@ -727,7 +727,7 @@ impl PlaybackSessionManager {
     ///
     /// Returns whether this stop crossed the watched threshold.
     pub async fn persist_stop(
-        db: &sqlx::SqlitePool,
+        ctx: &crate::AppContext,
         user: &db::User,
         item_id: Option<uuid::Uuid>,
         final_ticks: Option<i64>,
@@ -739,10 +739,24 @@ impl PlaybackSessionManager {
         let Some(final_ticks) = final_ticks else {
             return Ok(false);
         };
-        let Ok(Some(media)) = db::Media::get_by_id(db, &item_id).await else {
+        let db = &ctx.db;
+        let Ok(Some(mut media)) = db::Media::get_by_id(db, &item_id).await else {
             return Ok(false);
         };
-        db::UserMediaState::update_playback(
+        let outro_start_ticks = if final_ticks > 0 {
+            let _ = media.grandparent(db).await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                ctx.addons.fetch_segments(&media, ctx, true),
+            )
+            .await
+            .ok()
+            .and_then(|segs| segs.outro.map(|o| o.start_ticks))
+            .filter(|&start| start > 0)
+        } else {
+            None
+        };
+        db::UserMediaState::update_playback_with_outro(
             db,
             user,
             &media,
@@ -750,6 +764,7 @@ impl PlaybackSessionManager {
             None, // don't overwrite stream selections on stop
             None,
             Self::played_length_seconds(db, &media, release).await,
+            outro_start_ticks,
         )
         .await
     }

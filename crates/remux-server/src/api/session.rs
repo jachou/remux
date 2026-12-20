@@ -535,9 +535,7 @@ pub async fn report_playback_stopped(
             .ctx
             .sessions
             .stopped(
-                &state
-                    .ctx
-                    .db,
+                &state.ctx,
                 &session.user,
                 psid,
                 &data,
@@ -603,9 +601,7 @@ pub async fn report_playback_stopped(
             .position_ticks
             .unwrap_or(0);
         let played = playback_session::PlaybackSessionManager::persist_stop(
-            &state
-                .ctx
-                .db,
+            &state.ctx,
             &session.user,
             Some(data.item_id),
             data.position_ticks,
