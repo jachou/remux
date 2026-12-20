@@ -279,6 +279,9 @@ pub(crate) fn select_external_subtitles<'a>(
     source_filename: Option<&str>,
     max_per_language: usize,
 ) -> Vec<&'a SubtitleInfo> {
+    if max_per_language == usize::MAX {
+        return ranked_external_subtitles(subs, preferred_languages, source_filename);
+    }
     if max_per_language <= 1 {
         let mut counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();

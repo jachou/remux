@@ -3497,7 +3497,7 @@ mod tests {
             id: source.id,
             media_streams: vec![api::MediaStream {
                 index: 0,
-                type_: api::MediaStreamType::Video,
+                type_: Some(api::MediaStreamType::Video),
                 ..Default::default()
             }],
             ..Default::default()
@@ -3518,7 +3518,7 @@ mod tests {
                         config: serde_json::Value::Null.into(),
                     },
                     resources: vec![crate::sdks::stremio::ResourceType::Subtitles],
-                    types: None,
+                    types: vec![],
                     enabled: true,
                     priority: 0,
                     created_at: now,
