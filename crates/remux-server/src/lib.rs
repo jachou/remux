@@ -303,50 +303,66 @@ pub async fn bind_and_serve(router: Router, addr: std::net::SocketAddr) -> Resul
 }
 
 /// Resolves the best available client IP for request logging: proxy headers
-/// (`CF-Connecting-IP`, first `X-Forwarded-For`, `X-Real-IP`) first, then the
-/// TCP peer address from `ConnectInfo<SocketAddr>` (unwrapping IPv4-mapped
-/// IPv6 addresses like `::ffff:192.168.1.10`).
+/// (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are only trusted when
+/// the direct TCP peer is a private/loopback reverse proxy (e.g., Caddy or
+/// Docker bridge). For `X-Forwarded-For`, picks the rightmost public IP if any
+/// exists (preventing leftmost header spoofing), otherwise the leftmost IP.
 fn request_client_ip(request: &axum::http::Request<axum::body::Body>) -> String {
-    let headers = request.headers();
-    if let Some(ip) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ip.to_string();
-    }
-    if let Some(ip) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ip.to_string();
-    }
-    if let Some(ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return ip.to_string();
-    }
-    if let Some(axum::extract::ConnectInfo(addr)) = request
+    let peer_ip = request
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-    {
-        let ip = match addr.ip() {
+        .map(|axum::extract::ConnectInfo(addr)| match addr.ip() {
             std::net::IpAddr::V6(v6) => v6
                 .to_ipv4_mapped()
                 .map(std::net::IpAddr::V4)
                 .unwrap_or(std::net::IpAddr::V6(v6)),
             v4 => v4,
-        };
-        return ip.to_string();
+        });
+    let peer_str = peer_ip.map(|ip| ip.to_string());
+    let peer_is_trusted_proxy = peer_str
+        .as_deref()
+        .is_some_and(crate::telemetry_store::is_private_ip);
+
+    if peer_is_trusted_proxy || peer_ip.is_none() {
+        let headers = request.headers();
+        if let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_string();
+        }
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            let parts: Vec<&str> = xff
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(pub_ip) = parts
+                .iter()
+                .rev()
+                .find(|ip| !crate::telemetry_store::is_private_ip(ip))
+            {
+                return (*pub_ip).to_string();
+            }
+            if let Some(first) = parts.first() {
+                return (*first).to_string();
+            }
+        }
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_string();
+        }
     }
-    "-".to_string()
+    peer_str.unwrap_or_else(|| "-".to_string())
 }
 
 /// Loads `Config` from `env`, layered over the compiled-in defaults. Shared by
@@ -607,7 +623,11 @@ pub async fn init_app(
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
                     let route = crate::telemetry::normalize_route(request.uri().path());
-                    let client_ip = request_client_ip(request);
+                    let client_ip = request
+                        .extensions()
+                        .get::<ClientIp>()
+                        .map(|c| c.0.as_str())
+                        .unwrap_or("-");
                     tracing::info_span!(
                         "request",
                         user = tracing::field::Empty,

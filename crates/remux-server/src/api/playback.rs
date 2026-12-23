@@ -2039,7 +2039,15 @@ async fn videos_stream_inner(
                     .unwrap_or(false)
             {
                 // Fast-Start acceleration: serve head/tail buffer from RAM, or redirect directly to CDN/resolver
-                if let Some(resp) = crate::fast_start::handle_playback_request(id, url, &headers, Some(request_headers)).await {
+                if let Some(resp) = crate::fast_start::handle_playback_request_with_device(
+                    id,
+                    device_id.as_deref(),
+                    url,
+                    &headers,
+                    Some(request_headers),
+                )
+                .await
+                {
                     return Ok(resp);
                 }
 

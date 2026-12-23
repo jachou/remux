@@ -6,7 +6,7 @@ use std::{convert::Infallible, time::Duration};
 use axum::{
     Extension, Json,
     extract::{Path, Query},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{
         Html, IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -19,30 +19,60 @@ use serde_json::json;
 
 use crate::{ClientIp, telemetry_store};
 
-fn guard_private(client_ip: Option<&Extension<ClientIp>>) -> Result<(), Response> {
-    let ip = client_ip.map(|Extension(c)| c.0.as_str()).unwrap_or("-");
-    if telemetry_store::is_private_ip(ip) {
-        Ok(())
-    } else {
+fn guard_private(
+    client_ip: Option<&Extension<ClientIp>>,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
+    let deny = || {
         Err((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Telemetry is only accessible from private LAN/VPN networks" })),
         )
             .into_response())
+    };
+    // Any Cloudflare edge header means this arrived over the public internet.
+    if headers.contains_key("cf-connecting-ip") || headers.contains_key("cf-ray") {
+        return deny();
+    }
+    // Fail closed if ANY hop in X-Forwarded-For or X-Real-IP is a public IP.
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !telemetry_store::is_private_ip(part) {
+                return deny();
+            }
+        }
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = xri.trim();
+        if !trimmed.is_empty() && !telemetry_store::is_private_ip(trimmed) {
+            return deny();
+        }
+    }
+    let ip = client_ip.map(|Extension(c)| c.0.as_str()).unwrap_or("");
+    if telemetry_store::is_private_ip(ip) {
+        Ok(())
+    } else {
+        deny()
     }
 }
 
 #[get("/telemetry")]
-pub async fn telemetry_page(client_ip: Option<Extension<ClientIp>>) -> Response {
-    if let Err(resp) = guard_private(client_ip.as_ref()) {
+pub async fn telemetry_page(
+    client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_private(client_ip.as_ref(), &headers) {
         return resp;
     }
     Html(TELEMETRY_HTML).into_response()
 }
 
 #[get("/telemetry/events")]
-pub async fn telemetry_sse(client_ip: Option<Extension<ClientIp>>) -> Response {
-    if let Err(resp) = guard_private(client_ip.as_ref()) {
+pub async fn telemetry_sse(
+    client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_private(client_ip.as_ref(), &headers) {
         return resp;
     }
     let Some(rx) = telemetry_store::subscribe_sse() else {
@@ -63,8 +93,11 @@ pub async fn telemetry_sse(client_ip: Option<Extension<ClientIp>>) -> Response {
 }
 
 #[get("/telemetry/api/overview")]
-pub async fn telemetry_api_overview(client_ip: Option<Extension<ClientIp>>) -> Response {
-    if let Err(resp) = guard_private(client_ip.as_ref()) {
+pub async fn telemetry_api_overview(
+    client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = guard_private(client_ip.as_ref(), &headers) {
         return resp;
     }
     let active_sessions = telemetry_store::active_sessions_snapshot();
@@ -82,7 +115,7 @@ pub async fn telemetry_api_overview(client_ip: Option<Extension<ClientIp>>) -> R
             "wyzieCalls": wyzie_total,
             "deadStreamRejections": dead_rejections,
         },
-        "cacheCapMb": 2048,
+        "cacheCapMb": crate::fast_start::FAST_START_MAX_BYTES / (1024 * 1024),
     }))
     .into_response()
 }
@@ -102,9 +135,10 @@ fn default_limit() -> i64 {
 #[get("/telemetry/api/sessions")]
 pub async fn telemetry_api_sessions(
     client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     Query(q): Query<SessionsQuery>,
 ) -> Response {
-    if let Err(resp) = guard_private(client_ip.as_ref()) {
+    if let Err(resp) = guard_private(client_ip.as_ref(), &headers) {
         return resp;
     }
     let sessions =
@@ -115,9 +149,10 @@ pub async fn telemetry_api_sessions(
 #[get("/telemetry/api/sessions/{psid}")]
 pub async fn telemetry_api_session_detail(
     client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     Path(psid): Path<String>,
 ) -> Response {
-    if let Err(resp) = guard_private(client_ip.as_ref()) {
+    if let Err(resp) = guard_private(client_ip.as_ref(), &headers) {
         return resp;
     }
     match telemetry_store::query_session_detail(&psid).await {
@@ -142,9 +177,10 @@ pub struct AnalyticsQuery {
 #[get("/telemetry/api/analytics")]
 pub async fn telemetry_api_analytics(
     client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     Query(q): Query<AnalyticsQuery>,
 ) -> Response {
-    if let Err(resp) = guard_private(client_ip.as_ref()) {
+    if let Err(resp) = guard_private(client_ip.as_ref(), &headers) {
         return resp;
     }
     let data = telemetry_store::query_analytics(q.days).await;
@@ -660,15 +696,31 @@ function closeDrawer() {
   $('backdrop').classList.remove('open');
 }
 
+function fmtTitle(s) {
+  const base = s.title || s.itemId || '-';
+  if (s.seasonNum != null && s.episodeNum != null) {
+    const se = `S${String(s.seasonNum).padStart(2, '0')}E${String(s.episodeNum).padStart(2, '0')}`;
+    return s.seriesName ? `${s.seriesName} · ${se} · ${base}` : `${se} · ${base}`;
+  }
+  return s.seriesName ? `${s.seriesName} · ${base}` : base;
+}
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-psid]');
+  if (el && el.dataset.psid) openSession(el.dataset.psid);
+});
+
 async function openSession(psid) {
   openPsid = psid;
   $('drawer').classList.add('open');
   $('backdrop').classList.add('open');
   $('d-timeline').innerHTML = '<div class="empty">Loading session trace...</div>';
   const res = await fetch('/telemetry/api/sessions/' + encodeURIComponent(psid));
+  if (openPsid !== psid) return;
   if (!res.ok) { $('d-timeline').innerHTML = '<div class="empty">Session not found.</div>'; return; }
   const { session: s, events } = await res.json();
-  $('d-title').textContent = s.title || s.itemId;
+  if (openPsid !== psid) return;
+  $('d-title').textContent = fmtTitle(s);
   $('d-sub').textContent = `${s.username} · ${s.clientApp} · ${s.networkLabel} (${s.clientIp}) · ${s.playSessionId}`;
   $('d-meta').innerHTML = [
     ['Status', statusBadge(s.status)],
@@ -731,10 +783,10 @@ async function loadOverview() {
     $('now-playing').innerHTML = '<div class="panel empty">No active playback sessions.</div>';
   } else {
     $('now-playing').innerHTML = '<div class="now-grid">' + active.map((s) => `
-      <div class="np-card" onclick="openSession('${esc(s.playSessionId)}')">
+      <div class="np-card" data-psid="${esc(s.playSessionId)}">
         <div class="np-top">
           <div>
-            <div class="np-title">${esc(s.title || s.itemId)}</div>
+            <div class="np-title">${esc(fmtTitle(s))}</div>
             <div class="np-sub">${esc(s.username)} · ${esc(s.clientApp)} · <span title="${esc(s.clientIp)}">${esc(s.networkLabel)}</span></div>
           </div>
           ${statusBadge(s.status)}
@@ -805,20 +857,18 @@ async function loadSessions() {
   if (!res.ok) return;
   const { sessions } = await res.json();
 
-  // Populate filter dropdowns once
-  const users = [...new Set(sessions.map((s) => s.username).filter(Boolean))];
-  const nets = [...new Set(sessions.map((s) => s.networkLabel).filter(Boolean))];
-  if ($('f-user').options.length <= 1 && users.length) {
-    users.forEach((x) => $('f-user').add(new Option(x, x)));
-  }
-  if ($('f-net').options.length <= 1 && nets.length) {
-    nets.forEach((x) => $('f-net').add(new Option(x, x)));
-  }
+  // Merge new users/networks into filter dropdowns dynamically
+  const addMissing = (sel, vals) => {
+    const existing = new Set([...sel.options].map((o) => o.value));
+    vals.forEach((x) => { if (!existing.has(x)) sel.add(new Option(x, x)); });
+  };
+  addMissing($('f-user'), [...new Set(sessions.map((s) => s.username).filter(Boolean))]);
+  addMissing($('f-net'), [...new Set(sessions.map((s) => s.networkLabel).filter(Boolean))]);
 
-  $('sessions-body').innerHTML = sessions.length ? sessions.map((s) => `<tr class="clickable" onclick="openSession('${esc(s.playSessionId)}')">
+  $('sessions-body').innerHTML = sessions.length ? sessions.map((s) => `<tr class="clickable" data-psid="${esc(s.playSessionId)}">
     <td class="mono">${fmtDateTime(s.startedAt)}</td>
     <td><div style="color:var(--ink);font-weight:500;">${esc(s.username)}</div><div class="td-sub" title="${esc(s.clientIp)}">${esc(s.networkLabel)} · ${esc(s.clientIp)}</div></td>
-    <td><div class="td-main">${esc(s.title || s.itemId)}</div><div class="td-sub">${esc(s.sourceName || '')} ${s.container ? `(${esc(s.container)} ${esc(s.videoCodec || '')})` : ''}</div></td>
+    <td><div class="td-main">${esc(fmtTitle(s))}</div><div class="td-sub">${esc(s.sourceName || '')} ${s.container ? `(${esc(s.container)} ${esc(s.videoCodec || '')})` : ''}</div></td>
     <td>${esc(s.clientApp)}</td>
     <td class="num mono">${fmtDur(s.activePlaySecs)}</td>
     <td class="num mono">${Math.round(s.percentWatched || 0)}%</td>
@@ -861,7 +911,8 @@ async function loadAnalytics() {
   </tr>`).join('') : '<tr><td colspan="3" class="empty">No clients yet.</td></tr>';
 }
 
-// SSE live stream
+// SSE live stream (debounced so bursts of stream events trigger a single refresh)
+let sseDebounce = null;
 function connectSse() {
   const es = new EventSource('/telemetry/events');
   es.onopen = () => {
@@ -869,9 +920,13 @@ function connectSse() {
     $('sse-label').textContent = 'live (sse)';
   };
   es.onmessage = () => {
-    loadOverview();
-    loadSessions();
-    if (openPsid) openSession(openPsid);
+    if (sseDebounce) return;
+    sseDebounce = setTimeout(() => {
+      sseDebounce = null;
+      loadOverview();
+      loadSessions();
+      if (openPsid) openSession(openPsid);
+    }, 750);
   };
   es.onerror = () => {
     $('sse-dot').className = 'dot warn';

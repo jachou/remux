@@ -1544,6 +1544,7 @@ pub(crate) fn is_browser_video_request(headers: &HeaderMap) -> bool {
 /// Serves chunks in real-time from an actively downloading in-flight pre-warm buffer.
 async fn serve_from_in_flight(
     item_id: Uuid,
+    device_id: Option<&str>,
     in_flight: &Arc<InFlightHead>,
     headers: &HeaderMap,
 ) -> Option<Response> {
@@ -1565,6 +1566,14 @@ async fn serve_from_in_flight(
             let content_len = end_offset.saturating_sub(req_start) + 1;
 
             crate::telemetry::record_fast_start_head_hit(content_len as usize);
+            crate::telemetry_store::record_stream_delivery_event(
+                device_id,
+                item_id,
+                "head",
+                content_len as usize,
+                None,
+                json!({ "reqStart": req_start, "endOffset": end_offset, "totalSize": in_flight.total_size, "inFlight": true }),
+            );
             info!(
                 %item_id,
                 req_start,
@@ -1695,12 +1704,12 @@ async fn serve_from_in_flight(
                             METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
                             crate::telemetry::record_fast_start_tail_hit(slice_len);
                             crate::telemetry_store::record_stream_delivery_event(
-                                None,
+                                device_id,
                                 item_id,
                                 "tail",
                                 slice_len,
                                 None,
-                                json!({ "reqStart": req_start, "endByte": end_byte, "totalSize": in_flight.total_size }),
+                                json!({ "reqStart": req_start, "endByte": end_byte, "totalSize": in_flight.total_size, "inFlight": true }),
                             );
                             info!(
                                 %item_id,
@@ -1732,6 +1741,15 @@ async fn serve_from_in_flight(
             }
 
             METRICS.redirects_issued.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::record_fast_start_direct_handoff();
+            crate::telemetry_store::record_stream_delivery_event(
+                device_id,
+                item_id,
+                "redirect_307",
+                0,
+                None,
+                json!({ "range": rng, "inFlight": true, "reason": "tail_miss" }),
+            );
             info!(
                 %item_id,
                 range = %rng,
@@ -1746,6 +1764,15 @@ async fn serve_from_in_flight(
         // Case 4: Any other range (continuous playback past head, seek)
         Some(rng) => {
             METRICS.redirects_issued.fetch_add(1, Ordering::Relaxed);
+            crate::telemetry::record_fast_start_direct_handoff();
+            crate::telemetry_store::record_stream_delivery_event(
+                device_id,
+                item_id,
+                "redirect_307",
+                0,
+                None,
+                json!({ "range": rng, "inFlight": true, "reason": "direct_handoff" }),
+            );
             info!(
                 %item_id,
                 range = %rng,
@@ -1906,6 +1933,16 @@ pub async fn handle_playback_request(
     headers: &HeaderMap,
     upstream_headers: Option<&HashMap<String, String>>,
 ) -> Option<Response> {
+    handle_playback_request_with_device(item_id, None, url, headers, upstream_headers).await
+}
+
+pub async fn handle_playback_request_with_device(
+    item_id: Uuid,
+    device_id: Option<&str>,
+    url: &str,
+    headers: &HeaderMap,
+    upstream_headers: Option<&HashMap<String, String>>,
+) -> Option<Response> {
     let is_remote = is_remote_client(headers);
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     // Streams requiring custom upstream request headers (Authorization, Cookie, Referer, etc.)
@@ -2038,7 +2075,7 @@ pub async fn handle_playback_request(
                     range_header,
                 ));
             }
-            if let Some(resp) = serve_from_in_flight(item_id, in_flight.value(), headers).await {
+            if let Some(resp) = serve_from_in_flight(item_id, device_id, in_flight.value(), headers).await {
                 return Some(resp);
             }
         }
@@ -2068,7 +2105,7 @@ pub async fn handle_playback_request(
                                 range_header,
                             ));
                         }
-                        if let Some(resp) = serve_from_in_flight(item_id, in_flight.value(), headers).await {
+                        if let Some(resp) = serve_from_in_flight(item_id, device_id, in_flight.value(), headers).await {
                             return Some(resp);
                         }
                         break;
@@ -2092,7 +2129,7 @@ pub async fn handle_playback_request(
                                 range_header,
                             ));
                         }
-                        if let Some(resp) = serve_from_in_flight(item_id, in_flight.value(), headers).await {
+                        if let Some(resp) = serve_from_in_flight(item_id, device_id, in_flight.value(), headers).await {
                             return Some(resp);
                         }
                         break;
@@ -2119,7 +2156,7 @@ pub async fn handle_playback_request(
                             range_header,
                         ));
                     }
-                    if let Some(resp) = serve_from_in_flight(item_id, in_flight.value(), headers).await {
+                    if let Some(resp) = serve_from_in_flight(item_id, device_id, in_flight.value(), headers).await {
                         return Some(resp);
                     }
                 }
@@ -2226,7 +2263,7 @@ pub async fn handle_playback_request(
 
             crate::telemetry::record_fast_start_head_hit(slice_len);
             crate::telemetry_store::record_stream_delivery_event(
-                None,
+                device_id,
                 item_id,
                 "head",
                 slice_len,
@@ -2284,7 +2321,7 @@ pub async fn handle_playback_request(
                             METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
                             crate::telemetry::record_fast_start_tail_hit(slice_len);
                             crate::telemetry_store::record_stream_delivery_event(
-                                None,
+                                device_id,
                                 item_id,
                                 "tail",
                                 slice_len,
@@ -2364,7 +2401,7 @@ pub async fn handle_playback_request(
                     METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
                     crate::telemetry::record_fast_start_resume_hit(slice_len);
                     crate::telemetry_store::record_stream_delivery_event(
-                        None,
+                        device_id,
                         item_id,
                         "resume",
                         slice_len,
@@ -2427,7 +2464,7 @@ pub async fn handle_playback_request(
             METRICS.redirects_issued.fetch_add(1, Ordering::Relaxed);
             crate::telemetry::record_fast_start_direct_handoff();
             crate::telemetry_store::record_stream_delivery_event(
-                None,
+                device_id,
                 item_id,
                 "redirect_307",
                 0,

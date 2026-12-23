@@ -21,8 +21,9 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 const PREWARM_LINK_WINDOW_SECS: u64 = 300;
-const MAX_PROGRESS_DELTA_SECS: f64 = 30.0;
+const MAX_PROGRESS_DELTA_SECS: f64 = 120.0;
 const STALE_ACTIVE_SESSION_SECS: u64 = 900;
+const STALE_PENDING_SESSION_SECS: u64 = 300;
 const DB_WRITE_CHANNEL_CAP: usize = 2048;
 const SSE_CHANNEL_CAP: usize = 256;
 
@@ -117,23 +118,30 @@ pub fn label_for_ip(ip_str: &str) -> String {
     }
 }
 
-/// True when the IP is loopback, RFC1918 private, or IPv6 ULA/link-local.
+/// True when the IP is loopback, RFC1918 private, RFC6598 CGNAT/Tailscale
+/// (`100.64.0.0/10`), link-local, or IPv6 ULA/link-local. Fails closed on
+/// empty or unknown (`"-"`) values.
 pub fn is_private_ip(ip_str: &str) -> bool {
     let trimmed = ip_str.trim();
     if trimmed.is_empty() || trimmed == "-" {
-        return true;
+        return false;
     }
     let Ok(parsed) = trimmed.parse::<IpAddr>() else {
         return false;
     };
+    let is_v4_private = |v4: std::net::Ipv4Addr| {
+        let o = v4.octets();
+        let is_cgnat = o[0] == 100 && (o[1] & 0xC0) == 64;
+        v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat
+    };
     match parsed {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => is_v4_private(v4),
         IpAddr::V6(v6) => {
             if v6.is_loopback() {
                 return true;
             }
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_loopback() || v4.is_private() || v4.is_link_local();
+                return is_v4_private(v4);
             }
             (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
@@ -363,9 +371,16 @@ pub async fn init(data_dir: &Path) -> anyhow::Result<()> {
     )
     .execute(&pool)
     .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);")
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_user_started ON sessions(username, started_at DESC);",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_net_started ON sessions(network_label, started_at DESC);",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_session_events_psid ON session_events(play_session_id, ts_ms);",
     )
@@ -386,10 +401,49 @@ pub async fn init(data_dir: &Path) -> anyhow::Result<()> {
     let writer_pool = pool.clone();
 
     tokio::spawn(async move {
-        while let Some(op) = rx.recv().await {
-            if let Err(e) = apply_write_op(&writer_pool, op).await {
-                debug!(error = %e, "telemetry.sqlite write failed");
+        let mut batch = Vec::with_capacity(64);
+        while let Some(first) = rx.recv().await {
+            batch.clear();
+            batch.push(first);
+            while batch.len() < 64 {
+                match rx.try_recv() {
+                    Ok(op) => batch.push(op),
+                    Err(_) => break,
+                }
             }
+            if batch.len() == 1 {
+                if let Ok(mut conn) = writer_pool.acquire().await {
+                    if let Err(e) = apply_write_op(&mut conn, batch.pop().unwrap()).await {
+                        debug!(error = %e, "telemetry.sqlite write failed");
+                    }
+                }
+            } else {
+                match writer_pool.begin().await {
+                    Ok(mut tx) => {
+                        let mut ok = true;
+                        for op in batch.drain(..) {
+                            if let Err(e) = apply_write_op(&mut tx, op).await {
+                                debug!(error = %e, "telemetry.sqlite batch write failed");
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            let _ = tx.commit().await;
+                        }
+                    }
+                    Err(e) => debug!(error = %e, "telemetry.sqlite begin tx failed"),
+                }
+            }
+        }
+    });
+
+    // Periodic 60s sweep so abandoned sessions & lookup indices never grow unboundedly.
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            sweep_stale_live_sessions();
         }
     });
 
@@ -414,19 +468,22 @@ fn enqueue(op: WriteOp) {
     }
 }
 
-fn broadcast_sse(event_type: &str, payload: Value) {
+fn broadcast_sse(event_type: &str, make_payload: impl FnOnce() -> Value) {
     if let Some(rt) = RUNTIME.get() {
+        if rt.sse_tx.receiver_count() == 0 {
+            return;
+        }
         let msg = json!({
             "type": event_type,
             "ts": now_ms(),
-            "data": payload,
+            "data": make_payload(),
         })
         .to_string();
         let _ = rt.sse_tx.send(msg);
     }
 }
 
-async fn apply_write_op(pool: &SqlitePool, op: WriteOp) -> sqlx::Result<()> {
+async fn apply_write_op(conn: &mut sqlx::SqliteConnection, op: WriteOp) -> sqlx::Result<()> {
     match op {
         WriteOp::UpsertSession(s) => {
             sqlx::query(
@@ -546,7 +603,7 @@ async fn apply_write_op(pool: &SqlitePool, op: WriteOp) -> sqlx::Result<()> {
             .bind(s.failover_count)
             .bind(s.error_count)
             .bind(&s.last_error)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         }
         WriteOp::InsertEvent {
@@ -566,7 +623,7 @@ async fn apply_write_op(pool: &SqlitePool, op: WriteOp) -> sqlx::Result<()> {
             .bind(duration_ms)
             .bind(summary)
             .bind(detail_json)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
         }
     }
@@ -638,15 +695,14 @@ pub fn record_prewarm_completed(
                 .retain(|_, v| v.instant.elapsed() <= cutoff);
         }
     }
-    broadcast_sse(
-        "prewarm",
+    broadcast_sse("prewarm", || {
         json!({
             "itemId": item_id.to_string(),
             "elapsedMs": elapsed_ms,
             "ok": ok,
             "summary": summary,
-        }),
-    );
+        })
+    });
 }
 
 pub fn record_playback_info(input: PlaybackInfoTelemetryInput) {
@@ -781,7 +837,7 @@ pub fn record_playback_info(input: PlaybackInfoTelemetryInput) {
         });
     }
 
-    broadcast_sse("session_update", json!(rec_snapshot));
+    broadcast_sse("session_update", || json!(rec_snapshot));
 }
 
 pub fn record_playback_started(
@@ -911,7 +967,7 @@ pub fn record_playback_started(
             .to_string(),
         ),
     });
-    broadcast_sse("session_update", json!(rec_snapshot));
+    broadcast_sse("session_update", || json!(rec_snapshot));
 }
 
 pub fn record_playback_progress(
@@ -950,8 +1006,15 @@ pub fn record_playback_progress(
 
         let new_status = if is_paused { "paused" } else { "playing" };
         if entry.rec.status != new_status {
+            let was_pending = entry.rec.status == "pending";
             entry.rec.status = new_status.to_string();
-            state_change = Some(if is_paused { "pause" } else { "resume" });
+            state_change = Some(if is_paused {
+                "pause"
+            } else if was_pending {
+                "play_start"
+            } else {
+                "resume"
+            });
         }
 
         if state_change.is_some() || entry.last_db_flush.elapsed() >= Duration::from_secs(15) {
@@ -968,7 +1031,11 @@ pub fn record_playback_progress(
             duration_ms: None,
             summary: format!(
                 "{} at {:.0}s",
-                if kind == "pause" { "Paused" } else { "Resumed" },
+                match kind {
+                    "pause" => "Paused",
+                    "play_start" => "Playback started",
+                    _ => "Resumed",
+                },
                 position_secs
             ),
             detail_json: None,
@@ -976,7 +1043,7 @@ pub fn record_playback_progress(
     }
     if let Some(rec) = flush_rec {
         enqueue(WriteOp::UpsertSession(rec.clone()));
-        broadcast_sse("session_update", json!(rec));
+        broadcast_sse("session_update", || json!(rec));
     }
 }
 
@@ -1033,7 +1100,7 @@ pub fn record_playback_stopped(play_session_id: &str, final_position_secs: Optio
             .to_string(),
         ),
     });
-    broadcast_sse("session_stopped", json!(rec_snapshot));
+    broadcast_sse("session_stopped", || json!(rec_snapshot));
 }
 
 /// Correlates a `/videos/:id/stream` Fast-Start or proxy event to the active
@@ -1124,7 +1191,7 @@ pub fn record_stream_delivery_event(
         summary,
         detail_json: Some(detail.to_string()),
     });
-    broadcast_sse("session_update", json!(rec_snapshot));
+    broadcast_sse("session_update", || json!(rec_snapshot));
 }
 
 pub fn record_wyzie_call(item_id: Option<Uuid>, detail: &str) {
@@ -1180,23 +1247,54 @@ pub fn record_dead_stream_rejection(item_id: Option<Uuid>, reason: &str) {
 // Query helpers for /telemetry/api/*
 // ---------------------------------------------------------------------------
 
-pub fn active_sessions_snapshot() -> Vec<SessionRecord> {
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    // Expire zombie sessions that haven't ticked in 15 minutes
-    let stale_ids: Vec<String> = live
-        .sessions
-        .iter()
-        .filter(|(_, s)| s.last_progress_instant.elapsed() > Duration::from_secs(STALE_ACTIVE_SESSION_SECS))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for id in stale_ids {
-        if let Some(mut s) = live.sessions.remove(&id) {
-            s.rec.status = "stopped".to_string();
-            s.rec.ended_at = Some(now_ms());
-            enqueue(WriteOp::UpsertSession(s.rec));
+fn sweep_stale_live_sessions() {
+    let mut expired: Vec<SessionRecord> = Vec::new();
+    {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let stale_ids: Vec<String> = live
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                let ttl = if s.rec.status == "pending" {
+                    STALE_PENDING_SESSION_SECS
+                } else {
+                    STALE_ACTIVE_SESSION_SECS
+                };
+                s.last_progress_instant.elapsed() > Duration::from_secs(ttl)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in stale_ids {
+            if let Some(mut s) = live.sessions.remove(&id) {
+                s.rec.status = "stopped".to_string();
+                s.rec.ended_at = Some(s.rec.updated_at);
+                expired.push(s.rec);
+            }
         }
+        // Prune lookup indices pointing to evicted sessions or expired prewarms
+        let active_keys: std::collections::HashSet<String> =
+            live.sessions.keys().cloned().collect();
+        live.device_item_index
+            .retain(|_, psid| active_keys.contains(psid));
+        live.item_recent_index
+            .retain(|_, (psid, _)| active_keys.contains(psid));
+        live.recent_prewarms
+            .retain(|_, p| p.instant.elapsed() <= Duration::from_secs(PREWARM_LINK_WINDOW_SECS));
     }
-    let mut out: Vec<SessionRecord> = live.sessions.values().map(|s| s.rec.clone()).collect();
+    for rec in expired {
+        enqueue(WriteOp::UpsertSession(rec));
+    }
+}
+
+pub fn active_sessions_snapshot() -> Vec<SessionRecord> {
+    sweep_stale_live_sessions();
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<SessionRecord> = live
+        .sessions
+        .values()
+        .filter(|s| s.rec.status != "pending")
+        .map(|s| s.rec.clone())
+        .collect();
     out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     out
 }
@@ -1345,7 +1443,7 @@ pub async fn query_analytics(days: Option<i64>) -> Value {
         .map(|d| now_ms() - d * 86_400 * 1000)
         .unwrap_or(0);
 
-    let users_rows = sqlx::query(
+    let users_fut = sqlx::query(
         r#"
         SELECT username,
                COUNT(*) AS plays,
@@ -1355,15 +1453,64 @@ pub async fn query_analytics(days: Option<i64>) -> Value {
                COALESCE(SUM(fs_redirects_307), 0) AS cdn_redirects,
                COALESCE(SUM(fs_proxy_hits), 0) AS proxy_hits
         FROM sessions
-        WHERE started_at >= ?1
+        WHERE started_at >= ?1 AND (status != 'pending' OR active_play_secs > 0)
         GROUP BY username
         ORDER BY total_play_secs DESC
         "#,
     )
     .bind(since_ms)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    .fetch_all(pool);
+
+    let titles_fut = sqlx::query(
+        r#"
+        SELECT COALESCE(series_name, title) AS display_title,
+               COUNT(*) AS plays,
+               COALESCE(SUM(active_play_secs), 0) AS total_play_secs
+        FROM sessions
+        WHERE started_at >= ?1 AND title != '' AND (status != 'pending' OR active_play_secs > 0)
+        GROUP BY display_title
+        ORDER BY total_play_secs DESC, plays DESC
+        LIMIT 12
+        "#,
+    )
+    .bind(since_ms)
+    .fetch_all(pool);
+
+    let net_fut = sqlx::query(
+        r#"
+        SELECT network_label,
+               COUNT(*) AS plays,
+               COALESCE(SUM(active_play_secs), 0) AS total_play_secs,
+               COALESCE(SUM(fs_bytes_ram), 0) AS bytes_ram
+        FROM sessions
+        WHERE started_at >= ?1 AND (status != 'pending' OR active_play_secs > 0)
+        GROUP BY network_label
+        ORDER BY plays DESC
+        "#,
+    )
+    .bind(since_ms)
+    .fetch_all(pool);
+
+    let client_fut = sqlx::query(
+        r#"
+        SELECT client_app,
+               COUNT(*) AS plays,
+               COALESCE(SUM(active_play_secs), 0) AS total_play_secs
+        FROM sessions
+        WHERE started_at >= ?1 AND (status != 'pending' OR active_play_secs > 0)
+        GROUP BY client_app
+        ORDER BY plays DESC
+        "#,
+    )
+    .bind(since_ms)
+    .fetch_all(pool);
+
+    let (users_res, titles_res, net_res, client_res) =
+        tokio::join!(users_fut, titles_fut, net_fut, client_fut);
+    let users_rows = users_res.unwrap_or_default();
+    let titles_rows = titles_res.unwrap_or_default();
+    let net_rows = net_res.unwrap_or_default();
+    let client_rows = client_res.unwrap_or_default();
 
     let users: Vec<Value> = users_rows
         .iter()
@@ -1382,23 +1529,6 @@ pub async fn query_analytics(days: Option<i64>) -> Value {
         })
         .collect();
 
-    let titles_rows = sqlx::query(
-        r#"
-        SELECT COALESCE(series_name, title) AS display_title,
-               COUNT(*) AS plays,
-               COALESCE(SUM(active_play_secs), 0) AS total_play_secs
-        FROM sessions
-        WHERE started_at >= ?1 AND title != ''
-        GROUP BY display_title
-        ORDER BY total_play_secs DESC, plays DESC
-        LIMIT 12
-        "#,
-    )
-    .bind(since_ms)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-
     let top_titles: Vec<Value> = titles_rows
         .iter()
         .map(|r| {
@@ -1411,23 +1541,6 @@ pub async fn query_analytics(days: Option<i64>) -> Value {
         })
         .collect();
 
-    let net_rows = sqlx::query(
-        r#"
-        SELECT network_label,
-               COUNT(*) AS plays,
-               COALESCE(SUM(active_play_secs), 0) AS total_play_secs,
-               COALESCE(SUM(fs_bytes_ram), 0) AS bytes_ram
-        FROM sessions
-        WHERE started_at >= ?1
-        GROUP BY network_label
-        ORDER BY plays DESC
-        "#,
-    )
-    .bind(since_ms)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
-
     let networks: Vec<Value> = net_rows
         .iter()
         .map(|r| {
@@ -1439,22 +1552,6 @@ pub async fn query_analytics(days: Option<i64>) -> Value {
             })
         })
         .collect();
-
-    let client_rows = sqlx::query(
-        r#"
-        SELECT client_app,
-               COUNT(*) AS plays,
-               COALESCE(SUM(active_play_secs), 0) AS total_play_secs
-        FROM sessions
-        WHERE started_at >= ?1
-        GROUP BY client_app
-        ORDER BY plays DESC
-        "#,
-    )
-    .bind(since_ms)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
 
     let clients: Vec<Value> = client_rows
         .iter()
@@ -1489,8 +1586,11 @@ mod tests {
         assert!(is_private_ip("192.168.0.15"));
         assert!(is_private_ip("192.168.1.107"));
         assert!(is_private_ip("192.168.4.3"));
+        assert!(is_private_ip("100.64.0.5"));
         assert!(is_private_ip("127.0.0.1"));
         assert!(!is_private_ip("203.0.113.42"));
+        assert!(!is_private_ip(""));
+        assert!(!is_private_ip("-"));
     }
 
     #[test]
