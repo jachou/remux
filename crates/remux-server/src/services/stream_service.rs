@@ -1703,13 +1703,7 @@ impl StreamService {
     /// No-op when this was not a group request.
     pub fn save_preference(&self, device_key: &str) {
         if let Some(candidate) = self.stream.as_ref() {
-            self.ctx
-                .store
-                .save(
-                    format!("pstream:{}:{}", self.item_id, device_key),
-                    candidate.id,
-                    std::time::Duration::from_secs(24 * 3600),
-                );
+            self.save_preference_for_stream(device_key, candidate.id);
         }
         if let Some((gid, _, _)) = &self.group {
             if let Some(uid) = self.user_id {
@@ -1723,6 +1717,16 @@ impl StreamService {
                 );
             }
         }
+    }
+
+    pub fn save_preference_for_stream(&self, device_key: &str, stream_id: Uuid) {
+        self.ctx
+            .store
+            .save(
+                format!("pstream:{}:{}", self.item_id, device_key),
+                stream_id,
+                std::time::Duration::from_secs(24 * 3600),
+            );
     }
 
     /// Record that `group_id` (a stream group UUID) belongs to `item_id` for the given user.

@@ -145,7 +145,112 @@ struct Caller {
     user_id: String,
     device_id: String,
     name: String,
+    client: String,
     public_base: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchPartyStreamHint {
+    /// True when at least one active room member is a browser/web client that
+    /// cannot Direct Play MKV/HEVC, so all room members should prefer the best
+    /// browser-compatible MP4 (H.264 + AAC/MP3) source when available.
+    pub prefer_browser_compatible: bool,
+    /// Effective stream UUID already chosen/playing in the room, if any.
+    pub active_stream_id: Option<Uuid>,
+}
+
+pub(crate) fn is_browser_client(app_name: &str) -> bool {
+    let lower = app_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("tvos")
+        || lower.contains("ios")
+        || lower.contains("android")
+        || lower.contains("macos")
+        || lower.contains("windows")
+        || lower.contains("linux")
+        || lower.contains("infuse")
+        || lower.contains("swiftfin")
+    {
+        return false;
+    }
+    lower.contains("web")
+        || lower.contains("github")
+        || lower.contains("browser")
+        || lower.contains("chrome")
+        || lower.contains("safari")
+        || lower.contains("firefox")
+        || lower.contains("edge")
+}
+
+/// Returns a Watch Party stream-selection hint if `user_id` is an active member
+/// of an open room that currently has `item_id` staged or playing.
+pub fn stream_hint_for(user_id: Uuid, item_id: Uuid) -> Option<WatchPartyStreamHint> {
+    let uid = user_id.simple().to_string();
+    let eng = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    for r in eng.rooms.values() {
+        if r.is_closed() {
+            continue;
+        }
+        let matches_item = r
+            .content_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            == Some(item_id);
+        if !matches_item {
+            continue;
+        }
+        let active = r.active_indices();
+        let is_member = active.iter().any(|&i| r.members[i].caller.user_id == uid);
+        if !is_member {
+            continue;
+        }
+        let prefer_browser_compatible = active
+            .iter()
+            .any(|&i| is_browser_client(&r.members[i].caller.client));
+        return Some(WatchPartyStreamHint {
+            prefer_browser_compatible,
+            active_stream_id: r.pinned_source_id,
+        });
+    }
+    None
+}
+
+/// Records the effective stream UUID chosen for `item_id` in the user's active
+/// Watch Party room so subsequent participants prefer the same stream when
+/// compatible. `override_existing` allows an explicit version pick by the host
+/// to replace the room's pinned stream.
+pub fn record_active_stream(
+    user_id: Uuid,
+    item_id: Uuid,
+    stream_id: Uuid,
+    override_existing: bool,
+) {
+    let uid = user_id.simple().to_string();
+    let mut eng = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    for r in eng.rooms.values_mut() {
+        if r.is_closed() {
+            continue;
+        }
+        let matches_item = r
+            .content_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            == Some(item_id);
+        if !matches_item {
+            continue;
+        }
+        let active = r.active_indices();
+        let member_idx = active.iter().copied().find(|&i| r.members[i].caller.user_id == uid);
+        if let Some(idx) = member_idx {
+            let is_host = r.members[idx].id == r.host_id;
+            if r.pinned_source_id.is_none() || (override_existing && is_host) {
+                r.pinned_source_id = Some(stream_id);
+            }
+            return;
+        }
+    }
 }
 
 fn caller_from(session: &auth::AuthSession, headers: &HeaderMap) -> Caller {
@@ -172,6 +277,7 @@ fn caller_from(session: &auth::AuthSession, headers: &HeaderMap) -> Caller {
         user_id: session.user.id.simple().to_string(),
         device_id: session.device.id.clone(),
         name: session.user.username.clone(),
+        client: session.device.app_name.clone(),
         public_base,
     }
 }
@@ -394,6 +500,9 @@ impl Member {
         if !c.public_base.is_empty() {
             self.caller.public_base = c.public_base.clone();
         }
+        if !c.client.is_empty() {
+            self.caller.client = c.client.clone();
+        }
     }
 }
 
@@ -407,6 +516,7 @@ struct Room {
     policy: String,
     revision: i32,
     content_id: Option<String>,
+    pinned_source_id: Option<Uuid>,
     item: Option<ItemInfo>,
     is_paused: bool,
     anchor: f64,
@@ -654,6 +764,7 @@ impl Room {
         self.revision += 1;
         self.generation += 1;
         self.anchor = 0.0;
+        self.pinned_source_id = None;
         self.anchor_at = now;
         self.ending_since = None;
         self.end_wait_fields();
@@ -780,6 +891,7 @@ impl Room {
     fn select_item(&mut self, item: ItemInfo) {
         if self.content_id.as_deref() != Some(item.id.as_str()) {
             self.generation += 1;
+            self.pinned_source_id = None;
         }
         self.content_id = Some(item.id.clone());
         self.item = Some(item);
@@ -1567,6 +1679,7 @@ pub async fn watchparty_create(
         policy,
         revision: 0,
         content_id: None,
+        pinned_source_id: None,
         item: None,
         is_paused: true,
         anchor: 0.0,
@@ -2346,4 +2459,145 @@ pub async fn watchparty_leave(
     };
     r.depart(me_idx, "", Utc::now());
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod watchparty_stream_hint_tests {
+    use super::*;
+
+    #[test]
+    fn browser_client_detection_distinguishes_web_from_native() {
+        assert!(is_browser_client("Moonfin on Github"));
+        assert!(is_browser_client("Jellyfin Web"));
+        assert!(is_browser_client("Moonfin Web"));
+        assert!(is_browser_client("Chrome"));
+        assert!(is_browser_client("Safari"));
+
+        assert!(!is_browser_client("Moonfin for tvOS"));
+        assert!(!is_browser_client("Moonfin for iOS"));
+        assert!(!is_browser_client("Moonfin for macOS"));
+        assert!(!is_browser_client("Moonfin for Android"));
+        assert!(!is_browser_client("Infuse-Direct"));
+        assert!(!is_browser_client("Swiftfin"));
+        assert!(!is_browser_client(""));
+    }
+
+    #[test]
+    fn stream_hint_reflects_room_members_and_pinned_source() {
+        let now = Utc::now();
+        let host_uid = Uuid::new_v4();
+        let guest_uid = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+        let other_item_id = Uuid::new_v4();
+        let stream_a = Uuid::new_v4();
+        let stream_b = Uuid::new_v4();
+
+        let room_id = format!("test-room-{}", Uuid::new_v4().simple());
+        let host_member = Member::new(
+            Caller {
+                user_id: host_uid.simple().to_string(),
+                device_id: "atv-1".to_string(),
+                name: "Shambs".to_string(),
+                client: "Moonfin for tvOS".to_string(),
+                public_base: String::new(),
+            },
+            now,
+        );
+        let guest_member = Member::new(
+            Caller {
+                user_id: guest_uid.simple().to_string(),
+                device_id: "web-1".to_string(),
+                name: "wulazaga".to_string(),
+                client: "Moonfin on Github".to_string(),
+                public_base: String::new(),
+            },
+            now,
+        );
+        let host_id = host_member.id.clone();
+        let (signal_tx, signal_rx) = watch::channel(0i64);
+        let mut room = Room {
+            id: room_id.clone(),
+            code: "TEST01".to_string(),
+            created_at: now,
+            phase: "playing".to_string(),
+            playback_state: "playing".to_string(),
+            mode: "host_pick".to_string(),
+            policy: "host_only".to_string(),
+            revision: 1,
+            content_id: Some(item_id.simple().to_string()),
+            pinned_source_id: None,
+            item: None,
+            is_paused: false,
+            anchor: 0.0,
+            anchor_at: now,
+            generation: 1,
+            host_id,
+            pin: None,
+            wait_command_id: String::new(),
+            wait_started: None,
+            wait_position: 0.0,
+            wait_host_only: false,
+            wait_by_id: None,
+            ready: HashSet::new(),
+            seq: 0,
+            dropped_through: 0,
+            ring: Vec::new(),
+            chat: Vec::new(),
+            suggestions: Vec::new(),
+            pin_failures: HashMap::new(),
+            members: vec![host_member, guest_member],
+            closed_at: None,
+            ending_since: None,
+            last_command_at: None,
+            farewell: None,
+            signal_tx,
+            signal_rx,
+        };
+        room.members[0].connected = true;
+        room.members[1].connected = true;
+
+        {
+            let mut eng = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+            eng.rooms.insert(room_id.clone(), room);
+        }
+
+        // Mixed room (tvOS + Web): prefer_browser_compatible = true for both
+        let h_host = stream_hint_for(host_uid, item_id).expect("host hint");
+        assert!(h_host.prefer_browser_compatible);
+        assert_eq!(h_host.active_stream_id, None);
+        assert_eq!(stream_hint_for(host_uid, other_item_id), None);
+
+        // First record sets pinned_source_id
+        record_active_stream(host_uid, item_id, stream_a, false);
+        assert_eq!(
+            stream_hint_for(guest_uid, item_id).unwrap().active_stream_id,
+            Some(stream_a)
+        );
+
+        // Guest cannot override existing pin, host with override_existing=true can
+        record_active_stream(guest_uid, item_id, stream_b, true);
+        assert_eq!(
+            stream_hint_for(guest_uid, item_id).unwrap().active_stream_id,
+            Some(stream_a)
+        );
+        record_active_stream(host_uid, item_id, stream_b, true);
+        assert_eq!(
+            stream_hint_for(guest_uid, item_id).unwrap().active_stream_id,
+            Some(stream_b)
+        );
+
+        // If the browser member leaves, prefer_browser_compatible flips to false
+        {
+            let mut eng = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+            let r = eng.rooms.get_mut(&room_id).unwrap();
+            r.members[1].gone_at = Some(now);
+        }
+        let h_native_only = stream_hint_for(host_uid, item_id).expect("native-only hint");
+        assert!(!h_native_only.prefer_browser_compatible);
+        assert_eq!(h_native_only.active_stream_id, Some(stream_b));
+
+        // Cleanup
+        let mut eng = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        eng.rooms.remove(&room_id);
+    }
 }

@@ -80,6 +80,87 @@ struct SourceExtras {
     subtitle_prefetch: Option<SubtitlePrefetch>,
 }
 
+/// True when a MediaSource can be Direct Played universally in web browsers
+/// (Chrome/Safari/Firefox/Edge) AND native players without transcoding:
+/// MP4/M4V/MOV container + H.264/AVC video + AAC/MP3 audio (if audio is present).
+fn is_browser_direct_play_compatible(source: &api::MediaSourceInfo) -> bool {
+    if !source.supports_direct_play {
+        return false;
+    }
+    let container_ok = matches!(
+        source.container,
+        Some(
+            remux_sdks::remux::VideoContainer::Mp4
+                | remux_sdks::remux::VideoContainer::M4v
+                | remux_sdks::remux::VideoContainer::Mov
+        )
+    );
+    if !container_ok {
+        return false;
+    }
+    let has_h264_video = source.media_streams.iter().any(|s| {
+        s.type_ == Some(api::MediaStreamType::Video)
+            && s.codec.as_deref().is_some_and(|c| {
+                matches!(
+                    c.trim().to_ascii_lowercase().as_str(),
+                    "h264" | "avc" | "avc1"
+                )
+            })
+    });
+    if !has_h264_video {
+        return false;
+    }
+    let audio_streams: Vec<&api::MediaStream> = source
+        .media_streams
+        .iter()
+        .filter(|s| s.type_ == Some(api::MediaStreamType::Audio))
+        .collect();
+    if audio_streams.is_empty() {
+        return true;
+    }
+    audio_streams.iter().any(|s| {
+        s.codec.as_deref().is_some_and(|c| {
+            matches!(
+                c.trim().to_ascii_lowercase().as_str(),
+                "aac" | "mp3" | "mp4a"
+            )
+        })
+    })
+}
+
+/// Picks which candidate index in `media_sources` should be promoted to #1 for
+/// a Watch Party participant. Never promotes a source that doesn't support
+/// Direct Play on the caller's device, and when a browser client is in the room
+/// only promotes universally browser-compatible MP4 sources.
+fn select_watchparty_source_index(
+    media_sources: &[api::MediaSourceInfo],
+    source_extras: &[SourceExtras],
+    hint: &crate::api::watchparty::WatchPartyStreamHint,
+) -> Option<usize> {
+    if let Some(target_id) = hint.active_stream_id {
+        if let Some(idx) = media_sources
+            .iter()
+            .zip(source_extras.iter())
+            .position(|(src, ext)| {
+                let id_matches = ext.effective_stream_id == target_id
+                    || ext.stream_id == target_id
+                    || src.id == target_id;
+                id_matches
+                    && src.supports_direct_play
+                    && (!hint.prefer_browser_compatible || is_browser_direct_play_compatible(src))
+            })
+        {
+            return Some(idx);
+        }
+    }
+    if hint.prefer_browser_compatible {
+        return media_sources
+            .iter()
+            .position(is_browser_direct_play_compatible);
+    }
+    None
+}
+
 struct SubtitlePrefetch {
     input_url: String,
     probe: api::MediaSourceInfo,
@@ -1011,6 +1092,45 @@ async fn items_playbackinfo_inner(
         );
     }
 
+    // Watch Party stream-alignment hint: if the caller is in an active Watch
+    // Party room for this item and did not explicitly pick a version, prefer
+    // the room's active stream (when compatible) or, if a browser participant
+    // is in the room, the highest-ranked browser-Direct-Play-compatible MP4
+    // (H.264 + AAC/MP3) so all participants play the exact same cut without
+    // forcing transcoding.
+    let watchparty_hint = if !is_live {
+        crate::api::watchparty::stream_hint_for(session.user.id, id)
+    } else {
+        None
+    };
+    let mut watchparty_promoted_stream_id: Option<Uuid> = None;
+    if !specific_stream_requested
+        && let Some(ref hint) = watchparty_hint
+        && let Some(promoted_idx) = select_watchparty_source_index(
+            &media_sources,
+            &source_extras,
+            hint,
+        )
+    {
+        if promoted_idx > 0 {
+            let src = media_sources.remove(promoted_idx);
+            let ext = source_extras.remove(promoted_idx);
+            let desc = external_descriptors.remove(promoted_idx);
+            watchparty_promoted_stream_id = Some(ext.effective_stream_id);
+            info!(
+                item_id = %id,
+                promoted_idx,
+                stream_id = %ext.effective_stream_id,
+                prefer_browser = hint.prefer_browser_compatible,
+                active_stream = ?hint.active_stream_id,
+                "WatchParty stream hint promoted compatible source to #1"
+            );
+            media_sources.insert(0, src);
+            source_extras.insert(0, ext);
+            external_descriptors.insert(0, desc);
+        }
+    }
+
     // Only the source that will actually play gets a background extraction.
     let selected_idx = if specific_stream_requested {
         q.media_source_id
@@ -1040,6 +1160,14 @@ async fn items_playbackinfo_inner(
             extras.stream_id,
             extras.effective_stream_id,
         );
+        if watchparty_hint.is_some() {
+            crate::api::watchparty::record_active_stream(
+                session.user.id,
+                id,
+                extras.effective_stream_id,
+                specific_stream_requested,
+            );
+        }
     }
     if let Some(prefetch) = source_extras
         .get_mut(selected_idx)
@@ -1086,6 +1214,9 @@ async fn items_playbackinfo_inner(
             .device
             .id,
     );
+    if let Some(promoted_id) = watchparty_promoted_stream_id {
+        service.save_preference_for_stream(&session.device.id, promoted_id);
+    }
 
     // When no specific stream was requested (initial load, or media_source_id == item_id),
     // override source[0].Id to equal the item ID — clients expect this for auto-play.
@@ -1118,6 +1249,15 @@ async fn items_playbackinfo_inner(
         // some clients construct the route from the final MediaSourceInfo ID.
         // Cache both keys when auto-play rewrites the first source ID.
         if source.id != delivery_source_id {
+            StreamService::save_device_selection(
+                &state.ctx,
+                &session
+                    .device
+                    .id,
+                id,
+                source.id,
+                extras.effective_stream_id,
+            );
             save_sidecar_subtitle_routes(
                 &state.ctx,
                 &session
@@ -6478,5 +6618,160 @@ mod tests {
             .expect_failure()
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    fn make_test_source(
+        id: crate::Uuid,
+        container: remux_sdks::remux::VideoContainer,
+        video_codec: &str,
+        audio_codec: &str,
+        direct_play: bool,
+    ) -> crate::api::MediaSourceInfo {
+        crate::api::MediaSourceInfo {
+            id,
+            e_tag: id,
+            container: Some(container),
+            supports_direct_play: direct_play,
+            media_streams: vec![
+                crate::api::MediaStream {
+                    type_: Some(crate::api::MediaStreamType::Video),
+                    codec: Some(video_codec.to_string()),
+                    index: 0,
+                    ..Default::default()
+                },
+                crate::api::MediaStream {
+                    type_: Some(crate::api::MediaStreamType::Audio),
+                    codec: Some(audio_codec.to_string()),
+                    index: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn make_test_extras(id: crate::Uuid) -> super::SourceExtras {
+        super::SourceExtras {
+            stream_id: id,
+            effective_stream_id: id,
+            external_subtitles: Vec::new(),
+            subtitle_prefetch: None,
+            subtitle_routes: (id, Vec::new()),
+        }
+    }
+
+    #[test]
+    fn watchparty_hint_all_native_keeps_4k_mkv_candidate_one() {
+        use remux_sdks::remux::VideoContainer;
+        let mkv = crate::Uuid::new_v4();
+        let mp4 = crate::Uuid::new_v4();
+        let sources = vec![
+            make_test_source(mkv, VideoContainer::Mkv, "hevc", "eac3", true),
+            make_test_source(mp4, VideoContainer::Mp4, "h264", "aac", true),
+        ];
+        let extras = vec![make_test_extras(mkv), make_test_extras(mp4)];
+        let hint = crate::api::watchparty::WatchPartyStreamHint {
+            prefer_browser_compatible: false,
+            active_stream_id: None,
+        };
+        assert_eq!(
+            super::select_watchparty_source_index(&sources, &extras, &hint),
+            None
+        );
+    }
+
+    #[test]
+    fn watchparty_hint_mixed_room_promotes_best_browser_mp4() {
+        use remux_sdks::remux::VideoContainer;
+        let mkv = crate::Uuid::new_v4();
+        let mp4_1080 = crate::Uuid::new_v4();
+        let mp4_720 = crate::Uuid::new_v4();
+        let sources = vec![
+            make_test_source(mkv, VideoContainer::Mkv, "hevc", "eac3", true),
+            make_test_source(mp4_1080, VideoContainer::Mp4, "h264", "aac", true),
+            make_test_source(mp4_720, VideoContainer::Mp4, "h264", "aac", true),
+        ];
+        let extras = vec![
+            make_test_extras(mkv),
+            make_test_extras(mp4_1080),
+            make_test_extras(mp4_720),
+        ];
+        let hint = crate::api::watchparty::WatchPartyStreamHint {
+            prefer_browser_compatible: true,
+            active_stream_id: None,
+        };
+        assert_eq!(
+            super::select_watchparty_source_index(&sources, &extras, &hint),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn watchparty_hint_mixed_room_without_compatible_mp4_does_not_force_transcode() {
+        use remux_sdks::remux::VideoContainer;
+        let mkv1 = crate::Uuid::new_v4();
+        let mkv2 = crate::Uuid::new_v4();
+        let mp4_hevc = crate::Uuid::new_v4();
+        let sources = vec![
+            make_test_source(mkv1, VideoContainer::Mkv, "hevc", "eac3", true),
+            make_test_source(mkv2, VideoContainer::Mkv, "h264", "aac", true),
+            make_test_source(mp4_hevc, VideoContainer::Mp4, "hevc", "aac", true),
+        ];
+        let extras = vec![
+            make_test_extras(mkv1),
+            make_test_extras(mkv2),
+            make_test_extras(mp4_hevc),
+        ];
+        let hint = crate::api::watchparty::WatchPartyStreamHint {
+            prefer_browser_compatible: true,
+            active_stream_id: None,
+        };
+        assert_eq!(
+            super::select_watchparty_source_index(&sources, &extras, &hint),
+            None
+        );
+    }
+
+    #[test]
+    fn watchparty_hint_follows_pinned_stream_only_when_compatible() {
+        use remux_sdks::remux::VideoContainer;
+        let mkv1 = crate::Uuid::new_v4();
+        let mkv2 = crate::Uuid::new_v4();
+        let mp4 = crate::Uuid::new_v4();
+        let sources = vec![
+            make_test_source(mkv1, VideoContainer::Mkv, "hevc", "eac3", true),
+            make_test_source(mkv2, VideoContainer::Mkv, "hevc", "eac3", true),
+            make_test_source(mp4, VideoContainer::Mp4, "h264", "aac", true),
+        ];
+        let extras = vec![
+            make_test_extras(mkv1),
+            make_test_extras(mkv2),
+            make_test_extras(mp4),
+        ];
+        // Native room pinned to mkv2 -> promotes mkv2
+        let native_pinned = crate::api::watchparty::WatchPartyStreamHint {
+            prefer_browser_compatible: false,
+            active_stream_id: Some(mkv2),
+        };
+        assert_eq!(
+            super::select_watchparty_source_index(&sources, &extras, &native_pinned),
+            Some(1)
+        );
+        // Mixed room where mkv2 was pinned -> skips incompatible mkv2, promotes mp4
+        let mixed_pinned_mkv = crate::api::watchparty::WatchPartyStreamHint {
+            prefer_browser_compatible: true,
+            active_stream_id: Some(mkv2),
+        };
+        assert_eq!(
+            super::select_watchparty_source_index(&sources, &extras, &mixed_pinned_mkv),
+            Some(2)
+        );
+        // DirectPlay=false source is never promoted
+        let mut non_dp = sources;
+        non_dp[2].supports_direct_play = false;
+        assert_eq!(
+            super::select_watchparty_source_index(&non_dp, &extras, &mixed_pinned_mkv),
+            None
+        );
     }
 }
