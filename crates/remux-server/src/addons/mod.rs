@@ -3330,6 +3330,17 @@ impl AddonService {
                 }
             }
         }
+        if !addons.is_empty() {
+            crate::telemetry_store::record_wyzie_call(
+                Some(media.id),
+                &format!(
+                    "{} addon(s) -> {} sub(s) in {} ms",
+                    addons.len(),
+                    subs.len(),
+                    instant.elapsed().as_millis()
+                ),
+            );
+        }
         if background {
             debug!(subs = subs.len(), addons = addons.len(), elapsed = ?instant.elapsed(), "subtitles fetched");
         } else {

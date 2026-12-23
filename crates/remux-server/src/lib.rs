@@ -57,6 +57,11 @@ pub mod jellyfin_client;
 pub use common::stable_media_uuid;
 pub mod db;
 pub mod telemetry;
+pub mod telemetry_store;
+pub mod telemetry_ui;
+
+#[derive(Clone, Debug)]
+pub struct ClientIp(pub String);
 #[cfg(feature = "desktop")]
 pub mod embedded_static;
 pub mod fast_start;
@@ -289,8 +294,59 @@ pub async fn bind_and_serve(router: Router, addr: std::net::SocketAddr) -> Resul
     let app = MapRequestLayer::new(rewrite_request_uri).layer(router);
     info!("starting webserver at {addr}");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app.into_make_service()).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
+}
+
+/// Resolves the best available client IP for request logging: proxy headers
+/// (`CF-Connecting-IP`, first `X-Forwarded-For`, `X-Real-IP`) first, then the
+/// TCP peer address from `ConnectInfo<SocketAddr>` (unwrapping IPv4-mapped
+/// IPv6 addresses like `::ffff:192.168.1.10`).
+fn request_client_ip(request: &axum::http::Request<axum::body::Body>) -> String {
+    let headers = request.headers();
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_string();
+    }
+    if let Some(axum::extract::ConnectInfo(addr)) = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        let ip = match addr.ip() {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        return ip.to_string();
+    }
+    "-".to_string()
 }
 
 /// Loads `Config` from `env`, layered over the compiled-in defaults. Shared by
@@ -370,6 +426,9 @@ pub async fn init_app(
 ) -> Result<(Router, AppContext)> {
     raise_open_file_limit();
     crate::telemetry::init();
+    if let Err(e) = crate::telemetry_store::init(&config.data_dir).await {
+        warn!(error = %e, "failed to initialize telemetry.sqlite");
+    }
     info!("starting remux {}", env!("CARGO_PKG_VERSION"));
     info!("config: {}", serde_json::to_string_pretty(&config).unwrap());
 
@@ -548,9 +607,11 @@ pub async fn init_app(
             tower_http::trace::TraceLayer::new_for_http()
                 .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
                     let route = crate::telemetry::normalize_route(request.uri().path());
+                    let client_ip = request_client_ip(request);
                     tracing::info_span!(
                         "request",
                         user = tracing::field::Empty,
+                        ip = %client_ip,
                         method = %request.method(),
                         route = %route
                     )
@@ -578,7 +639,9 @@ pub async fn init_app(
                 .on_failure(()),
         )
         .layer(middleware::from_fn(
-            |request: Request, next: Next| async move {
+            |mut request: Request, next: Next| async move {
+                let client_ip = request_client_ip(&request);
+                request.extensions_mut().insert(ClientIp(client_ip));
                 let method = request.method().as_str().to_string();
                 let path = request.uri().path().to_string();
                 let start = std::time::Instant::now();

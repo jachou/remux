@@ -253,6 +253,58 @@ pub fn record_active_stream(
     }
 }
 
+/// Snapshot of active and recently-lingering Watch Party rooms for `/telemetry`.
+pub fn rooms_telemetry_json() -> Value {
+    let now = Utc::now();
+    let eng = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rooms: Vec<Value> = eng
+        .rooms
+        .values()
+        .map(|r| {
+            let active = r.active_indices();
+            let members: Vec<Value> = active
+                .iter()
+                .map(|&i| {
+                    let m = &r.members[i];
+                    json!({
+                        "username": m.caller.name,
+                        "client": m.caller.client,
+                        "isBrowser": is_browser_client(&m.caller.client),
+                        "isHost": m.id == r.host_id,
+                        "connected": m.connected,
+                        "status": m.status,
+                    })
+                })
+                .collect();
+            json!({
+                "roomId": r.id,
+                "code": r.code,
+                "phase": r.phase,
+                "playbackState": r.playback_state,
+                "closed": r.is_closed(),
+                "contentId": r.content_id,
+                "title": r.item.as_ref().map(|it| it.title.clone()),
+                "pinnedSourceId": r.pinned_source_id.map(|u| u.to_string()),
+                "positionSecs": round3(r.position(now)),
+                "isPaused": r.is_paused,
+                "memberCount": members.len(),
+                "members": members,
+                "createdAtMs": r.created_at.timestamp_millis(),
+            })
+        })
+        .collect();
+    rooms.sort_by(|a, b| {
+        let ac = a["closed"].as_bool().unwrap_or(false);
+        let bc = b["closed"].as_bool().unwrap_or(false);
+        ac.cmp(&bc).then_with(|| {
+            b["createdAtMs"]
+                .as_i64()
+                .cmp(&a["createdAtMs"].as_i64())
+        })
+    });
+    json!({ "rooms": rooms })
+}
+
 fn caller_from(session: &auth::AuthSession, headers: &HeaderMap) -> Caller {
     let proto = headers
         .get("x-forwarded-proto")

@@ -1304,6 +1304,24 @@ pub async fn prewarm_fast_start(
     METRICS.prewarms_succeeded.fetch_add(1, Ordering::Relaxed);
     let elapsed = start_time.elapsed();
     crate::telemetry::record_fast_start_prewarm(elapsed.as_millis() as u64);
+    crate::telemetry_store::record_prewarm_completed(
+        item_id,
+        elapsed.as_millis() as u64,
+        true,
+        format!(
+            "Pre-warmed {:.1} MB head + {:.1} MB tail ({}ms)",
+            head_bytes.len() as f64 / 1_048_576.0,
+            tail_bytes.as_ref().map(|b| b.len()).unwrap_or(0) as f64 / 1_048_576.0,
+            elapsed.as_millis()
+        ),
+        json!({
+            "headBytes": head_bytes.len(),
+            "tailBytes": tail_bytes.as_ref().map(|b| b.len()).unwrap_or(0),
+            "resumeBytes": resume_buffer.as_ref().map(|(_, b)| b.len()).unwrap_or(0),
+            "totalSize": total_size,
+            "cdnHost": head_resp_host(&direct_cdn_url),
+        }),
+    );
 
     info!(
         %original_url,
@@ -1676,8 +1694,14 @@ async fn serve_from_in_flight(
                             METRICS.hits_tail.fetch_add(1, Ordering::Relaxed);
                             METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
                             crate::telemetry::record_fast_start_tail_hit(slice_len);
-
-                            crate::telemetry::record_fast_start_tail_hit(slice_len);
+                            crate::telemetry_store::record_stream_delivery_event(
+                                None,
+                                item_id,
+                                "tail",
+                                slice_len,
+                                None,
+                                json!({ "reqStart": req_start, "endByte": end_byte, "totalSize": in_flight.total_size }),
+                            );
                             info!(
                                 %item_id,
                                 req_start,
@@ -2201,6 +2225,14 @@ pub async fn handle_playback_request(
             METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
 
             crate::telemetry::record_fast_start_head_hit(slice_len);
+            crate::telemetry_store::record_stream_delivery_event(
+                None,
+                item_id,
+                "head",
+                slice_len,
+                None,
+                json!({ "reqStart": req_start, "endOffset": end_offset, "totalSize": entry.total_size }),
+            );
             info!(
                 %item_id,
                 req_start,
@@ -2251,6 +2283,14 @@ pub async fn handle_playback_request(
                             METRICS.hits_tail.fetch_add(1, Ordering::Relaxed);
                             METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
                             crate::telemetry::record_fast_start_tail_hit(slice_len);
+                            crate::telemetry_store::record_stream_delivery_event(
+                                None,
+                                item_id,
+                                "tail",
+                                slice_len,
+                                None,
+                                json!({ "reqStart": req_start, "endByte": end_byte, "totalSize": entry.total_size }),
+                            );
 
                             info!(
                                 %item_id,
@@ -2323,6 +2363,14 @@ pub async fn handle_playback_request(
                     METRICS.hits_resume.fetch_add(1, Ordering::Relaxed);
                     METRICS.bytes_served_lan.fetch_add(slice_len as u64, Ordering::Relaxed);
                     crate::telemetry::record_fast_start_resume_hit(slice_len);
+                    crate::telemetry_store::record_stream_delivery_event(
+                        None,
+                        item_id,
+                        "resume",
+                        slice_len,
+                        None,
+                        json!({ "reqStart": req_start, "endByte": end_byte, "totalSize": entry.total_size }),
+                    );
 
                     info!(
                         %item_id,
@@ -2378,6 +2426,14 @@ pub async fn handle_playback_request(
         Some(rng) => {
             METRICS.redirects_issued.fetch_add(1, Ordering::Relaxed);
             crate::telemetry::record_fast_start_direct_handoff();
+            crate::telemetry_store::record_stream_delivery_event(
+                None,
+                item_id,
+                "redirect_307",
+                0,
+                None,
+                json!({ "range": rng, "isRemote": is_remote }),
+            );
             let token_expired = entry.created_at.elapsed() >= Duration::from_secs(3600);
             let must_use_resolver =
                 token_expired || (is_remote && is_ip_locked_cdn_url(&entry.direct_cdn_url));

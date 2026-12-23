@@ -315,8 +315,7 @@ pub fn record_tmdb_recs_cache_miss() {
     TMDB_RECS_MISSES.fetch_add(1, Ordering::Relaxed);
 }
 
-#[get("/admin/telemetry")]
-pub async fn admin_telemetry(_session: auth::AdminSession) -> Result<impl IntoResponse> {
+pub fn snapshot_json() -> serde_json::Value {
     let uptime_secs = STARTED_AT.elapsed().as_secs();
 
     let (total_requests, total_errors, mut routes, recent_slow) = {
@@ -378,7 +377,7 @@ pub async fn admin_telemetry(_session: auth::AdminSession) -> Result<impl IntoRe
     let tmdb_misses = TMDB_RECS_MISSES.load(Ordering::Relaxed);
     let tmdb_entries = crate::api::moonfin::tmdb_recommendations_cache_entry_count();
 
-    Ok(Json(serde_json::json!({
+    serde_json::json!({
         "uptimeSeconds": uptime_secs,
         "http": {
             "totalRequests": total_requests,
@@ -416,7 +415,12 @@ pub async fn admin_telemetry(_session: auth::AdminSession) -> Result<impl IntoRe
             "cacheHits": tmdb_hits,
             "cacheMisses": tmdb_misses,
         },
-    })))
+    })
+}
+
+#[get("/admin/telemetry")]
+pub async fn admin_telemetry(_session: auth::AdminSession) -> Result<impl IntoResponse> {
+    Ok(Json(snapshot_json()))
 }
 
 #[cfg(test)]

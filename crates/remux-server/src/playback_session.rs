@@ -404,6 +404,19 @@ impl PlaybackSessionManager {
                 position_secs,
                 "▶ Playback started"
             );
+            crate::telemetry_store::record_playback_started(
+                log_session_id,
+                auth_session.user.id,
+                &auth_session.user.username,
+                &auth_session.device.id,
+                &auth_session.device.app_name,
+                item_id,
+                &media_title,
+                source_title.clone(),
+                effective_play_method.as_ref().map(|m| format!("{m:?}")),
+                position_secs as f64,
+                None,
+            );
         }
 
         Ok(())
@@ -427,6 +440,9 @@ impl PlaybackSessionManager {
             Some(ps) => ps,
             None => return Ok(ProgressMilestones::default()),
         };
+        let pos_secs = data.position_ticks.unwrap_or(ps.position_ticks) as f64 / 10_000_000.0;
+        let is_paused = data.is_paused;
+        crate::telemetry_store::record_playback_progress(psid, pos_secs, is_paused);
 
         // If the session has no valid item and the progress report can't supply one,
         // it's a ghost (e.g. an unclaimed transcode stub). Evict it instead of
@@ -709,6 +725,10 @@ impl PlaybackSessionManager {
             position_ticks = ?final_ticks,
             position_available = final_ticks.is_some(),
             "Playback stopped"
+        );
+        crate::telemetry_store::record_playback_stopped(
+            psid,
+            final_ticks.map(|t| t as f64 / 10_000_000.0),
         );
         Ok(played)
     }

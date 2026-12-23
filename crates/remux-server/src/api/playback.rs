@@ -172,6 +172,7 @@ struct SubtitlePrefetch {
 #[post("/items/{id}/playbackinfo")]
 pub async fn items_playbackinfo(
     headers: headers::HeaderMap,
+    client_ip: Option<axum::Extension<crate::ClientIp>>,
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(id): Path<Uuid>,
@@ -229,18 +230,21 @@ pub async fn items_playbackinfo(
     q.device_profile = query
         .device_profile
         .or(q.device_profile);
-    items_playbackinfo_inner(headers, state, session, id, q).await
+    let ip = client_ip.map(|axum::Extension(c)| c.0).unwrap_or_else(|| "-".to_string());
+    items_playbackinfo_inner(headers, ip, state, session, id, q).await
 }
 
 #[get("/items/{id}/playbackinfo")]
 pub async fn items_playbackinfo_get(
     headers: headers::HeaderMap,
+    client_ip: Option<axum::Extension<crate::ClientIp>>,
     State(state): State<AppState>,
     session: auth::AuthSession,
     Path(id): Path<Uuid>,
     Query(q): Query<api::PlaybackInfoQuery>,
 ) -> Result<impl IntoResponse> {
-    items_playbackinfo_inner(headers, state, session, id, q).await
+    let ip = client_ip.map(|axum::Extension(c)| c.0).unwrap_or_else(|| "-".to_string());
+    items_playbackinfo_inner(headers, ip, state, session, id, q).await
 }
 
 /// Load remembered audio/subtitle stream selections for a user+item
@@ -301,6 +305,7 @@ fn playback_original_language(
 
 async fn items_playbackinfo_inner(
     headers: headers::HeaderMap,
+    client_ip: String,
     state: AppState,
     session: auth::AuthSession,
     id: Uuid,
@@ -1372,6 +1377,75 @@ async fn items_playbackinfo_inner(
 
     let total_ms = pbi_start.elapsed().as_millis() as u64;
     crate::telemetry::record_playbackinfo(total_ms, discovery_ms, probe_ms, was_cached);
+    {
+        let s0 = info.media_sources.first();
+        let video_codec = s0.and_then(|s| {
+            s.media_streams
+                .iter()
+                .find(|m| m.type_ == Some(api::MediaStreamType::Video))
+                .and_then(|m| m.codec.clone())
+        });
+        let audio_codec = s0.and_then(|s| {
+            s.media_streams
+                .iter()
+                .find(|m| m.type_ == Some(api::MediaStreamType::Audio))
+                .and_then(|m| m.codec.clone())
+        });
+        let wp_hint_summary = watchparty_promoted_stream_id.map(|sid| {
+            format!(
+                "WatchParty promoted stream {} (browser_compat={})",
+                sid,
+                watchparty_hint
+                    .as_ref()
+                    .map(|h| h.prefer_browser_compatible)
+                    .unwrap_or(false)
+            )
+        });
+        let runtime_secs = s0
+            .and_then(|s| s.run_time_ticks)
+            .filter(|&t| t > 0)
+            .map(|t| t / 10_000_000)
+            .or(item_runtime_seconds);
+        let item_title = subtitle_media
+            .as_ref()
+            .map(|m| m.title.clone())
+            .unwrap_or_default();
+        let media_kind = subtitle_media.as_ref().map(|m| format!("{:?}", m.kind));
+        let season_num = subtitle_media.as_ref().and_then(|m| m.parent_idx);
+        let episode_num = subtitle_media.as_ref().and_then(|m| m.idx);
+        crate::telemetry_store::record_playback_info(
+            crate::telemetry_store::PlaybackInfoTelemetryInput {
+                play_session_id: play_session_id.clone(),
+                user_id: session.user.id,
+                username: session.user.username.clone(),
+                device_id: session.device.id.clone(),
+                client_app: session.device.app_name.clone(),
+                client_ip,
+                item_id: id,
+                title: item_title,
+                series_name: None,
+                season_num,
+                episode_num,
+                media_kind,
+                stream_id: watchparty_promoted_stream_id.or(original_first_source_id),
+                source_name: s0.and_then(|s| s.name.clone()).map(|n| {
+                    n.lines().next().unwrap_or(&n).trim().to_string()
+                }),
+                container: s0.and_then(|s| s.container.as_ref().map(|c| c.to_string())),
+                video_codec,
+                audio_codec,
+                file_size_bytes: s0.and_then(|s| s.size),
+                runtime_secs,
+                watchparty_hint: wp_hint_summary,
+                total_ms,
+                discovery_ms,
+                probe_ms,
+                subs_ms,
+                probed_cached: was_cached,
+                sources_count: info.media_sources.len(),
+            },
+        );
+    }
     info!(
         item_id = %id,
         play_session_id = %play_session_id,
@@ -1801,6 +1875,10 @@ async fn videos_stream_inner(
                 fallback_stream = %cand.id,
                 "seamlessly falling back to healthy sibling stream"
             );
+            crate::telemetry_store::record_dead_stream_rejection(
+                Some(id),
+                &format!("Failover from dead stream {} to {}", media.id, cand.id),
+            );
             if let Some(new_si) = cand.stream_info.clone() {
                 descriptor = new_si.descriptor.clone();
                 si = new_si;
@@ -1967,6 +2045,17 @@ async fn videos_stream_inner(
 
                 if crate::fast_start::is_remote_client(&headers) {
                     tracing::info!(item = %id, url = %url, "remote client uncached: redirecting directly to upstream resolver (307)");
+                    crate::telemetry_store::record_stream_delivery_event(
+                        device_id.as_deref(),
+                        id,
+                        "redirect_307",
+                        0,
+                        None,
+                        serde_json::json!({
+                            "reason": "remote_uncached",
+                            "range": headers.get(axum::http::header::RANGE).and_then(|v| v.to_str().ok()),
+                        }),
+                    );
                     return Ok(axum::response::Redirect::temporary(url).into_response());
                 }
 
@@ -1982,6 +2071,17 @@ async fn videos_stream_inner(
                         tracing::warn!(item = %id, direct_cdn = %direct_cdn_url, "refusing to 307 redirect client to error placeholder video");
                     } else {
                         tracing::info!(item = %id, direct_cdn = %direct_cdn_url, "redirecting client directly to CDN edge (307)");
+                        crate::telemetry_store::record_stream_delivery_event(
+                            device_id.as_deref(),
+                            id,
+                            "redirect_307",
+                            0,
+                            None,
+                            serde_json::json!({
+                                "reason": "cached_direct_cdn",
+                                "range": headers.get(axum::http::header::RANGE).and_then(|v| v.to_str().ok()),
+                            }),
+                        );
                         return Ok(axum::response::Redirect::temporary(&direct_cdn_url).into_response());
                     }
                 }
@@ -1994,6 +2094,17 @@ async fn videos_stream_inner(
         }
 
         tracing::info!(item = %id, media_source = ?q.media_source_id, "serving stream directly to client via proxy (200/206)");
+        crate::telemetry_store::record_stream_delivery_event(
+            device_id.as_deref(),
+            id,
+            "proxy",
+            0,
+            None,
+            serde_json::json!({
+                "reason": "proxy_stream",
+                "range": headers.get(axum::http::header::RANGE).and_then(|v| v.to_str().ok()),
+            }),
+        );
         let resp = if let Some(addon_id) = descriptor.addon_id() {
             let addon = state
                 .ctx
