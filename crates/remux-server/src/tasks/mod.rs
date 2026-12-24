@@ -22,6 +22,7 @@ mod clean_transcode_folder;
 mod clear_cache;
 mod clear_image_cache;
 mod jellyfin_import;
+pub(crate) mod new_on_streaming;
 mod purge_iptv;
 mod purge_media;
 mod purge_metrics;
@@ -39,6 +40,7 @@ use clean_transcode_folder::CleanTranscodeFolderTask;
 use clear_cache::ClearCacheTask;
 use clear_image_cache::ClearImageCacheTask;
 use jellyfin_import::JellyfinImportTask;
+use new_on_streaming::SyncNewOnStreamingTask;
 use purge_iptv::PurgeIptvTask;
 use purge_media::PurgeMediaTask;
 use purge_metrics::PurgeMetricsTask;
@@ -356,12 +358,31 @@ impl TaskService {
         service
             .register_task(Arc::new(PurgeMetricsTask))
             .await?;
-        let triggers = db::TaskTrigger::get_all(
+        service
+            .register_task(Arc::new(SyncNewOnStreamingTask))
+            .await?;
+        let mut triggers = db::TaskTrigger::get_all(
             &service
                 .ctx
                 .db,
         )
         .await?;
+        if !triggers
+            .iter()
+            .any(|t| t.task_id.eq_ignore_ascii_case("sync_new_on_streaming"))
+        {
+            let default_trigger = db::TaskTrigger {
+                task_id: "sync_new_on_streaming".to_string(),
+                kind: TaskTriggerInfoType::DailyTrigger,
+                cron: Some("0 4 * * *".to_string()),
+                ..Default::default()
+            };
+            if let Err(e) = default_trigger.save(&service.ctx.db).await {
+                warn!(error = %e, "Failed to persist default sync_new_on_streaming trigger");
+            } else {
+                triggers.push(default_trigger);
+            }
+        }
         for trigger in triggers {
             if let Err(e) = service
                 .add_trigger(trigger.clone())
