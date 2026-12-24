@@ -2237,20 +2237,43 @@ async fn item_for_user(
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
             warm_providers_cache(&state.ctx, &media);
         }
-        state
-            .ctx
-            .addons
-            .refresh_streams(
-                &mut media,
-                &state.ctx,
-                Some(
-                    session
-                        .user
-                        .id,
-                ),
-            )
-            .await
-            .log_err("failed to refresh sources");
+        // Stale-while-revalidate: if this item already has cached streams in DB
+        // (and wasn't explicitly invalidated via metadata refresh), serve the
+        // detail page immediately and refresh streams in the background so a
+        // slow or timed-out upstream scraper never stalls opening the details
+        // screen for 10+ seconds.
+        let has_cached_streams = media.streams_refreshed_at.is_some()
+            && media
+                .streams(&state.ctx.db)
+                .await
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+        if has_cached_streams {
+            let ctx = state.ctx.clone();
+            let mut bg_media = media.clone();
+            let user_id = session.user.id;
+            tokio::spawn(async move {
+                ctx.addons
+                    .refresh_streams(&mut bg_media, &ctx, Some(user_id))
+                    .await
+                    .log_err("failed to refresh sources in background");
+            });
+        } else {
+            state
+                .ctx
+                .addons
+                .refresh_streams(
+                    &mut media,
+                    &state.ctx,
+                    Some(
+                        session
+                            .user
+                            .id,
+                    ),
+                )
+                .await
+                .log_err("failed to refresh sources");
+        }
 
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
             crate::services::stream_service::spawn_preemptive_probe_with_opts(

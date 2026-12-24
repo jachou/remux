@@ -986,10 +986,12 @@ pub async fn get_tmdb_studio_logos(_session: auth::AuthSession) -> Result<impl I
     ))
 }
 
+/// Publicly readable studio/network logo proxy (no `AuthSession`), matching
+/// Jellyfin `/Items/{id}/Images/*` so client image loaders (`AsyncImage`,
+/// `Nuke`, `<img>`) can fetch `logoUrl` without Authorization headers.
 #[get("/moonfin/tmdb/studioimage/{company_id}")]
 pub async fn get_tmdb_studio_image(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
     Path(company_id): Path<i64>,
 ) -> Result<impl IntoResponse> {
     if let Some(bytes) = STUDIO_IMAGE_CACHE.get(&company_id) {
