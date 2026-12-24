@@ -23,12 +23,12 @@ use crate::{
 pub const NEW_ON_STREAMING_NS: Uuid =
     Uuid::from_u128(0x9b7e_4c2a_8f1d_4e6b_a3c5_7d2e_1f4b_8a90);
 
-const LOOKBACK_DAYS: i64 = 30;
+const LOOKBACK_DAYS: i64 = 45;
 const MAX_ITEMS_PER_COLLECTION: usize = 30;
 const MIN_VOTE_COUNT: u32 = 5;
-/// Exclude News (10763) and Talk Shows (10767) from TV Discover results so
-/// daily talk/news broadcasts don't crowd out scripted series.
-const EXCLUDED_TV_GENRES: &str = "10763,10767";
+/// Exclude Kids (10762), News (10763), Reality (10764), Soap (10766), and
+/// Talk Shows (10767) from TV Discover results.
+const EXCLUDED_TV_GENRES: &str = "10762,10763,10764,10766,10767";
 
 pub struct StreamingFeedSpec {
     pub slug: &'static str,
@@ -219,9 +219,11 @@ async fn fetch_discover(
         params.push(("primary_release_date.gte", since_str.to_string()));
         params.push(("primary_release_date.lte", today_str.to_string()));
     } else {
-        // `air_date` catches both brand-new series and returning seasons.
-        params.push(("air_date.gte", since_str.to_string()));
-        params.push(("air_date.lte", today_str.to_string()));
+        // Use `first_air_date` so only genuinely new series premiered in the
+        // lookback window appear (instead of 30-year-old weekly shows like
+        // The Simpsons / Law & Order / Jeopardy!).
+        params.push(("first_air_date.gte", since_str.to_string()));
+        params.push(("first_air_date.lte", today_str.to_string()));
         params.push(("without_genres", EXCLUDED_TV_GENRES.to_string()));
     }
 
@@ -346,7 +348,22 @@ impl Task for SyncNewOnStreamingTask {
                 });
             collection.title = spec.title.to_string();
             collection.kind = db::MediaKind::Collection;
+            collection.collection_kind = Some(db::CollectionKind::Smart);
             collection.collection_media_kind = Some(db::CollectionMediaKind::Mixed);
+            collection.collection_smart_filter = Some(remux_sdks::remux::CollectionFilter {
+                match_mode: remux_sdks::remux::FilterMatchMode::All,
+                groups: vec![remux_sdks::remux::FilterGroup {
+                    match_mode: remux_sdks::remux::FilterMatchMode::All,
+                    rules: vec![remux_sdks::remux::FilterRule::Catalog {
+                        op: remux_sdks::remux::SetOp::In,
+                        catalog_ids: vec![collection_id],
+                    }],
+                }],
+            });
+            collection.collection_default_sort =
+                Some(vec![remux_sdks::remux::ItemSortBy::CatalogOrder]);
+            collection.collection_default_sort_order =
+                Some(vec![remux_sdks::remux::SortOrder::Ascending]);
             collection.save(&ctx.db).await?;
 
             let catalog_id = format!("addon:{NEW_ON_STREAMING_NS}:{}", spec.slug);
