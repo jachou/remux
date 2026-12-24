@@ -192,15 +192,17 @@ fn merge_and_rank(
 
 async fn fetch_discover(
     http: &reqwest::Client,
+    tmdb_base_url: &str,
     api_key: &str,
     media_type: &str,
     providers: &str,
     since_str: &str,
     today_str: &str,
 ) -> Result<Vec<TmdbDiscoverItem>> {
-    let url = format!("https://api.themoviedb.org/3/discover/{media_type}");
+    let base = tmdb_base_url.trim_end_matches('/');
+    let url = format!("{base}/discover/{media_type}");
+    let is_bearer = api_key.starts_with("eyJ");
     let mut params: Vec<(&str, String)> = vec![
-        ("api_key", api_key.to_string()),
         ("language", "en-US".to_string()),
         ("watch_region", "US".to_string()),
         ("with_watch_providers", providers.to_string()),
@@ -210,6 +212,9 @@ async fn fetch_discover(
         ("include_adult", "false".to_string()),
         ("page", "1".to_string()),
     ];
+    if !is_bearer {
+        params.push(("api_key", api_key.to_string()));
+    }
     if media_type == "movie" {
         params.push(("primary_release_date.gte", since_str.to_string()));
         params.push(("primary_release_date.lte", today_str.to_string()));
@@ -221,7 +226,13 @@ async fn fetch_discover(
     }
 
     let full_url = url::Url::parse_with_params(&url, &params)?;
-    let resp = http.get(full_url).send().await?;
+    let mut req = http
+        .get(full_url)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if is_bearer {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = req.send().await?;
     if !resp.status().is_success() {
         anyhow::bail!("TMDB discover/{media_type} returned {}", resp.status());
     }
@@ -280,8 +291,24 @@ impl Task for SyncNewOnStreamingTask {
             progress.report(idx, total_feeds);
 
             let (movies_res, series_res) = tokio::join!(
-                fetch_discover(&http, &api_key, "movie", spec.providers, &since_str, &today_str),
-                fetch_discover(&http, &api_key, "tv", spec.providers, &since_str, &today_str),
+                fetch_discover(
+                    &http,
+                    &ctx.config.tmdb_base_url,
+                    &api_key,
+                    "movie",
+                    spec.providers,
+                    &since_str,
+                    &today_str,
+                ),
+                fetch_discover(
+                    &http,
+                    &ctx.config.tmdb_base_url,
+                    &api_key,
+                    "tv",
+                    spec.providers,
+                    &since_str,
+                    &today_str,
+                ),
             );
 
             let movies = match movies_res {
