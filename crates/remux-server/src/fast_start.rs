@@ -58,6 +58,23 @@ pub const FAST_START_RESUME_HEAD_SIZE: usize = FAST_START_RESUME_HEAD_SIZE_4K;
 /// requiring more probe bytes seamlessly fetch subsequent 16 MB slices directly from RAM.
 pub const FAST_START_HEAD_SERVE_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
+/// Initial chunk size (4 MB) served when a client requests starting at byte 0.
+/// Native players (`mpv`, `KSPlayer`, `Infuse`) frequently issue multiple
+/// `Range: bytes=0-` probes during startup/track-switching just to read the
+/// ~400 KB–2 MB container header before seeking to tail cues or the playback
+/// offset. Capping `req_start == 0` to 4 MB cuts wasted upload bandwidth by ~75%
+/// while sequential `req_start > 0` reads still receive full 16 MB RAM chunks.
+pub const FAST_START_INITIAL_PROBE_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+
+#[inline]
+pub fn head_serve_chunk_size(req_start: u64) -> usize {
+    if req_start == 0 {
+        FAST_START_INITIAL_PROBE_CHUNK_SIZE
+    } else {
+        FAST_START_HEAD_SERVE_CHUNK_SIZE
+    }
+}
+
 /// Resume buffer size in bytes for standard 1080p Continue Watching streams: 48 MB.
 pub const FAST_START_RESUME_BUFFER_SIZE_1080P: usize = 56 * 1024 * 1024;
 
@@ -1557,7 +1574,8 @@ async fn serve_from_in_flight(
             let (req_start, req_end) = parse_range_bounds(rng, in_flight.total_size)
                 .unwrap_or((0, in_flight.total_size.saturating_sub(1)));
 
-            let max_chunk_end = req_start + (FAST_START_HEAD_SERVE_CHUNK_SIZE as u64).saturating_sub(1);
+            let max_chunk_end =
+                req_start + (head_serve_chunk_size(req_start) as u64).saturating_sub(1);
             let max_head_end = (in_flight.target_head_size as u64).saturating_sub(1);
             let end_offset = max_head_end
                 .min(max_chunk_end)
@@ -2251,7 +2269,7 @@ pub async fn handle_playback_request_with_device(
                 parse_range_bounds(rng, entry.total_size).unwrap_or((0, entry.total_size.saturating_sub(1)));
 
             let start_idx = req_start as usize;
-            let max_chunk_end = (start_idx + FAST_START_HEAD_SERVE_CHUNK_SIZE).saturating_sub(1);
+            let max_chunk_end = (start_idx + head_serve_chunk_size(req_start)).saturating_sub(1);
             let end_idx = (req_end as usize)
                 .min(max_chunk_end)
                 .min(head_len.saturating_sub(1));
@@ -4187,5 +4205,12 @@ mod tests {
             &format!("bytes={}-{}", remux_size - 9 * 1024 * 1024, remux_size - 1),
             remux_size
         ));
+    }
+
+    #[test]
+    fn head_serve_chunk_caps_byte_zero_to_4mb_and_keeps_16mb_sequential() {
+        assert_eq!(head_serve_chunk_size(0), 4 * 1024 * 1024);
+        assert_eq!(head_serve_chunk_size(420_239), 16 * 1024 * 1024);
+        assert_eq!(head_serve_chunk_size(4 * 1024 * 1024), 16 * 1024 * 1024);
     }
 }
