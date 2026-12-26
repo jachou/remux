@@ -9,13 +9,13 @@ RUST_IMAGE="${REMUX_RUST_IMAGE:-rust:1.88-bookworm}"
 BUILD_MEM="${REMUX_BUILD_MEM:-4g}"
 BUILD_CPUS="${REMUX_BUILD_CPUS:-2}"
 BUILD_JOBS="${REMUX_BUILD_JOBS:-1}"
-TEST_FILTER=""
+TEST_FILTERS=()
 SKIP_BUILD=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --test)
-      TEST_FILTER="${2:-}"
+      TEST_FILTERS+=("${2:-}")
       shift 2
       ;;
     --skip-build)
@@ -36,8 +36,9 @@ done
 mkdir -p "$CARGO_CACHE_DIR"
 
 CMD=""
-if [[ -n "$TEST_FILTER" ]]; then
-  CMD="nice -n 10 cargo test --release --lib -p remux-server ${TEST_FILTER} -- --nocapture"
+if [[ ${#TEST_FILTERS[@]} -gt 0 ]]; then
+  FILTER_ARGS="$(printf '%q ' "${TEST_FILTERS[@]}")"
+  CMD="nice -n 10 cargo test --release --lib -p remux-server -- ${FILTER_ARGS}--nocapture"
 fi
 if [[ "$SKIP_BUILD" == "false" ]]; then
   BUILD_CMD="nice -n 10 cargo build --release --bin remux-server"

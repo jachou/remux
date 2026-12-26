@@ -31,6 +31,46 @@ use super::{mock_items, stub_json};
 
 pub const VIRTUAL_ROOT_ID: Uuid = uuid!("f47ac10b-58cc-4372-a567-0e02b2c3d479");
 
+const NEIGHBOR_PREFETCH_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+
+static RECENT_EPISODE_ITEM_PREWARM: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(Uuid, Uuid), (Uuid, Option<i64>, std::time::Instant)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Detects when a client (e.g. Moonfin) prefetches the adjacent `N+1` episode
+/// right after opening episode `N` (or while another pre-warm is still in-flight).
+/// Returns `true` when the secondary episode should be downgraded to probe/liveness
+/// only instead of launching a competing 64 MB High-priority RAM download.
+fn should_downgrade_neighbor_episode_prewarm(
+    user_id: Uuid,
+    series_key: Option<Uuid>,
+    episode_id: Uuid,
+    episode_idx: Option<i64>,
+    has_inflight_prewarm: bool,
+) -> bool {
+    let Some(series_id) = series_key else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    let mut map = RECENT_EPISODE_ITEM_PREWARM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() > 64 {
+        map.retain(|_, (_, _, ts)| now.saturating_duration_since(*ts) <= std::time::Duration::from_secs(60));
+    }
+    let key = (user_id, series_id);
+    if let Some(&(prev_id, prev_idx, prev_ts)) = map.get(&key) {
+        if prev_id != episode_id && now.saturating_duration_since(prev_ts) <= NEIGHBOR_PREFETCH_WINDOW {
+            let is_next_sequential = matches!((prev_idx, episode_idx), (Some(p), Some(cur)) if cur == p + 1);
+            if is_next_sequential || has_inflight_prewarm {
+                return true;
+            }
+        }
+    }
+    map.insert(key, (episode_id, episode_idx, now));
+    false
+}
+
 pub struct ItemsQueryResult {
     pub items: Vec<api::BaseItemDto>,
     pub total_count: i64,
@@ -1729,6 +1769,51 @@ pub async fn items_special_features(
     Ok(Json(Vec::<api::BaseItemDto>::new()))
 }
 
+/// Returns manual (non-smart) BoxSet collections that contain `id`.
+/// Implementing this avoids Moonfin's 404 fallback that otherwise scans every
+/// BoxSet in the library via N+1 `/items?ParentId=...` requests on every detail page.
+#[get("/items/{id}/collections")]
+pub async fn items_collections(
+    State(state): State<AppState>,
+    _session: auth::AuthSession,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse> {
+    let collection_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT m.id FROM media m \
+         JOIN media_relations r ON r.left_media_id = m.id \
+         WHERE r.right_media_id = ?1 \
+           AND m.kind = 'collection' \
+           AND (m.collection_kind IS NULL OR m.collection_kind != 'smart') \
+           AND (r.role IS NULL OR r.role = 'collection') \
+         ORDER BY m.title ASC",
+    )
+    .bind(id)
+    .fetch_all(&state.ctx.db)
+    .await?;
+
+    if collection_ids.is_empty() {
+        return Ok(Json(api::BaseItemDtoQueryResult {
+            items: Vec::new(),
+            total_record_count: 0,
+            start_index: 0,
+        }));
+    }
+
+    let mut records = db::Media::get_by_ids(&state.ctx.db, &collection_ids).await?;
+    records.sort_by(|a, b| a.title.cmp(&b.title));
+    let total = records.len() as i64;
+    let items = records
+        .into_iter()
+        .map(|m| api::db_media_to_item(m, false))
+        .collect();
+
+    Ok(Json(api::BaseItemDtoQueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
 #[get("/items/{id}/externalidinfos")]
 pub async fn items_external_id_infos(
     _state: State<AppState>,
@@ -2276,13 +2361,32 @@ async fn item_for_user(
         }
 
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
+            let (foreground, ep_allow_ram) = if media.kind == db::MediaKind::Episode
+                && allow_ram_prewarm
+                && should_downgrade_neighbor_episode_prewarm(
+                    session.user.id,
+                    media.grandparent_id.or(media.parent_id),
+                    media.id,
+                    media.idx,
+                    !crate::fast_start::IN_FLIGHT_PREWARMS.is_empty(),
+                ) {
+                debug!(
+                    item_id = %media.id,
+                    idx = ?media.idx,
+                    "downgrading neighbor-episode prefetch to liveness/probe only (skipping competing RAM prewarm)"
+                );
+                (false, false)
+            } else {
+                (true, allow_ram_prewarm)
+            };
+
             crate::services::stream_service::spawn_preemptive_probe_with_opts(
                 &state.ctx,
                 media.id,
                 Some(session.user.id),
                 crate::services::stream_service::PreemptiveProbeOpts {
-                    foreground: true,
-                    allow_ram_prewarm,
+                    foreground,
+                    allow_ram_prewarm: ep_allow_ram,
                     ..Default::default()
                 },
             );
@@ -9204,5 +9308,105 @@ mod tests {
             .is_none(),
             "episode /localtrailers must not trigger movie pre-warm"
         );
+    }
+
+    #[tokio::test]
+    async fn items_collections_returns_manual_collections_only() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = auth_header_with_token(&token);
+
+        let mut movie = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Movie,
+            title: "Test Franchise Movie".into(),
+            external_ids: db::ExternalIds {
+                tmdb: Some(999_999),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        movie.save(&ctx.db).await.unwrap();
+
+        let mut manual_col = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Mixed),
+            title: "Franchise BoxSet".into(),
+            ..Default::default()
+        };
+        manual_col.save(&ctx.db).await.unwrap();
+        db::MediaRelation::add_collection_items(&ctx.db, &manual_col.id, &[movie.id])
+            .await
+            .unwrap();
+
+        let mut smart_col = db::Media {
+            id: Uuid::new_v4(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Mixed),
+            title: "New on Streaming".into(),
+            ..Default::default()
+        };
+        smart_col.save(&ctx.db).await.unwrap();
+        db::MediaRelation::add_collection_items(&ctx.db, &smart_col.id, &[movie.id])
+            .await
+            .unwrap();
+
+        let resp = server
+            .get(&format!("/items/{}/collections", movie.id))
+            .add_header(http::header::AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        let items = body["Items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["Name"].as_str(), Some("Franchise BoxSet"));
+        assert_eq!(body["TotalRecordCount"].as_i64(), Some(1));
+    }
+
+    #[test]
+    fn neighbor_episode_prefetch_downgrades_ram_prewarm() {
+        let user = Uuid::new_v4();
+        let series = Uuid::new_v4();
+        let ep3 = Uuid::new_v4();
+        let ep4 = Uuid::new_v4();
+        let ep6 = Uuid::new_v4();
+
+        // First open of Ep 3 gets full RAM prewarm.
+        assert!(!super::should_downgrade_neighbor_episode_prewarm(
+            user,
+            Some(series),
+            ep3,
+            Some(3),
+            false
+        ));
+        // Immediate N+1 prefetch of Ep 4 is downgraded even if Ep 3 finished.
+        assert!(super::should_downgrade_neighbor_episode_prewarm(
+            user,
+            Some(series),
+            ep4,
+            Some(4),
+            false
+        ));
+        // Re-requesting Ep 3 itself is never downgraded.
+        assert!(!super::should_downgrade_neighbor_episode_prewarm(
+            user,
+            Some(series),
+            ep3,
+            Some(3),
+            true
+        ));
+        // Jumping to non-adjacent Ep 6 while no prewarm is in-flight gets full RAM prewarm.
+        assert!(!super::should_downgrade_neighbor_episode_prewarm(
+            user,
+            Some(series),
+            ep6,
+            Some(6),
+            false
+        ));
     }
 }
